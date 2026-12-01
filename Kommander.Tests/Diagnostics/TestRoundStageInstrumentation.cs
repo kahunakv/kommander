@@ -97,7 +97,7 @@ public sealed class TestRoundStageInstrumentation
 
             // The return gaps are signed by design: negative when the next write was queued before the
             // previous one ended. Every other stage is an interval.
-            Assert.Empty(recorder.NegativeStages.Where(stage => !SignedStages.Contains(stage)));
+            Assert.DoesNotContain(recorder.NegativeStages, stage => !SignedStages.Contains(stage));
 
             Assert.Equal(Calls, stages["leader.round"].Count);
             foreach (string stage in LeaderChain)
@@ -228,7 +228,7 @@ public sealed class TestRoundStageInstrumentation
 
             // The return gaps are signed by design: negative when the next write was queued before the
             // previous one ended. Every other stage is an interval.
-            Assert.Empty(recorder.NegativeStages.Where(stage => !SignedStages.Contains(stage)));
+            Assert.DoesNotContain(recorder.NegativeStages, stage => !SignedStages.Contains(stage));
             Assert.Equal(Calls, stages["leader.round"].Count);
             Assert.Equal(Calls, stages["leader.resume"].Count);
             AssertResumeHalvesAddUp(stages);

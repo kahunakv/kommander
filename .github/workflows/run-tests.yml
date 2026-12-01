@@ -65,4 +65,30 @@ jobs:
         # DSTProbe is excluded too. Those tests take a plan or a folder from the environment and
         # skip without one, so they would run here as a row of skips that says nothing — and would
         # spend half an hour if anybody ever set the variable in this job.
-        run: (cd Kommander.Tests && dotnet test -l "console;verbosity=detailed" --settings coverlet.runsettings --filter "Category!=Stress&Category!=DSTRandom&Category!=DSTProbe" --blame-hang --blame-hang-timeout 120s)
+        #
+        # A native crash of the test process (exit code 139, SIGSEGV) leaves only "Test process
+        # crashed" in the log: no test name and no stack. The runtime settings below make it write
+        # a crash report (the native and managed stack of every thread, as JSON) and a heap dump
+        # when it crashes. The test process inherits them through the test host.
+        env:
+          DOTNET_DbgEnableMiniDump: '1'
+          DOTNET_DbgMiniDumpType: '2'
+          DOTNET_DbgMiniDumpName: ${{ runner.temp }}/crash-dumps/coredump.%p
+          DOTNET_EnableCrashReport: '1'
+        run: |
+          mkdir -p "$RUNNER_TEMP/crash-dumps"
+          (cd Kommander.Tests && dotnet test -l "console;verbosity=detailed" --settings coverlet.runsettings --filter "Category!=Stress&Category!=DSTRandom&Category!=DSTProbe" --blame-hang --blame-hang-timeout 120s)
+      - name: Upload crash diagnostics
+        # The blame sequence file lists the tests in the order they started, so the last entries
+        # name the tests that were running when the process crashed or hung. The crash report
+        # and the dump come from the runtime settings of the step above.
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-crash-diagnostics
+          path: |
+            ${{ runner.temp }}/crash-dumps/
+            Kommander.Tests/TestResults/**/Sequence_*.xml
+            Kommander.Tests/TestResults/**/*.dmp
+          if-no-files-found: ignore
+          retention-days: 7

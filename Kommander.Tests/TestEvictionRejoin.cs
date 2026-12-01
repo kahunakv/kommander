@@ -851,7 +851,7 @@ public sealed class TestEvictionRejoin
 
             // A survivor must take the partition. Without the notice nobody ever campaigns.
             await WaitForCondition(
-                () => n1.AmILeaderQuick(1).GetAwaiter().GetResult() || n2.AmILeaderQuick(1).GetAwaiter().GetResult(),
+                () => n1.AmILeaderQuick(1).AsTask().GetAwaiter().GetResult() || n2.AmILeaderQuick(1).AsTask().GetAwaiter().GetResult(),
                 ct, timeoutMs: 30_000);
 
             // The restarted replica follows the new leader and holds the old frontier.

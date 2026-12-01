@@ -71,14 +71,14 @@ public sealed class TestFairWalSchedulerReturnGathering
         using SerializedWal wal = new();
         using FairWalScheduler scheduler = NewScheduler(wal, LongWindow, SlowSync);
 
-        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait);
+        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
         Assert.Equal(0, scheduler.TotalReturnsAwaited);
 
         // Back inside the window: the next synced write of the partition expects it back.
-        await Propose(scheduler, Loop, 2).Completed.WaitAsync(Wait);
+        await Propose(scheduler, Loop, 2).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
         Assert.Equal(1, scheduler.TotalReturnsAwaited);
 
-        await Propose(scheduler, Loop, 3).Completed.WaitAsync(Wait);
+        await Propose(scheduler, Loop, 3).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
         Assert.Equal(2, scheduler.TotalReturnsAwaited);
 
         // A partition alone never waits for itself: it is back as soon as its write is enqueued.
@@ -99,7 +99,7 @@ public sealed class TestFairWalSchedulerReturnGathering
         using FairWalScheduler scheduler = NewScheduler(wal, LongWindow, SlowSync);
 
         scheduler.ExpectReturnsForTesting(Loop);
-        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait);
+        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
         Assert.Equal(1, scheduler.TotalReturnsAwaited);
 
         int writesBefore = wal.Started;
@@ -115,8 +115,8 @@ public sealed class TestFairWalSchedulerReturnGathering
 
         Operation back = Propose(scheduler, Loop, 2);
 
-        RaftWalCompletion otherDone = await other.Completed.WaitAsync(Wait);
-        RaftWalCompletion backDone = await back.Completed.WaitAsync(Wait);
+        RaftWalCompletion otherDone = await other.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        RaftWalCompletion backDone = await back.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         WriteCall shared = Assert.Single(wal.Calls.Skip(writesBefore));
         Assert.True(shared.Sync);
@@ -146,7 +146,7 @@ public sealed class TestFairWalSchedulerReturnGathering
 
         using Gate gate = wal.Block(Loop);
         Operation first = Propose(scheduler, Loop, 1);
-        await gate.Entered.WaitAsync(Wait);
+        await gate.Entered.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Operation other = Propose(scheduler, Other, 100);
         await WaitUntil(() => scheduler.TotalReturnGathers == 1);
@@ -157,7 +157,7 @@ public sealed class TestFairWalSchedulerReturnGathering
         Assert.False(other.Completed.IsCompleted);
 
         gate.Open();
-        await first.Completed.WaitAsync(Wait);
+        await first.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
         await WaitUntil(() => scheduler.TotalReturnsAwaited == 1);
 
         // The write ended; its partition is expected back, so the batch is still held.
@@ -167,8 +167,8 @@ public sealed class TestFairWalSchedulerReturnGathering
 
         Operation back = Propose(scheduler, Loop, 2);
 
-        await other.Completed.WaitAsync(Wait);
-        await back.Completed.WaitAsync(Wait);
+        await other.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        await back.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Assert.Equal(2, wal.Calls.Count);
         Assert.Equal(
@@ -191,7 +191,7 @@ public sealed class TestFairWalSchedulerReturnGathering
 
         using Gate gate = wal.Block(Loop);
         Operation first = Propose(scheduler, Loop, 1);
-        await gate.Entered.WaitAsync(Wait);
+        await gate.Entered.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Operation other = Propose(scheduler, Other, 100);
 
@@ -202,8 +202,8 @@ public sealed class TestFairWalSchedulerReturnGathering
 
         gate.Open();
 
-        await first.Completed.WaitAsync(Wait);
-        await other.Completed.WaitAsync(Wait);
+        await first.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        await other.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Assert.Equal(2, wal.Calls.Count);
         Assert.Equal(0, scheduler.TotalReturnGathers);
@@ -228,15 +228,15 @@ public sealed class TestFairWalSchedulerReturnGathering
 
         using Gate gate = wal.Block(Third);
         Operation plug = Propose(scheduler, Third, 900);
-        await gate.Entered.WaitAsync(Wait);
+        await gate.Entered.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Operation firstWriter = Enqueue(scheduler, Loop, 1, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1);
         Operation secondWriter = Enqueue(scheduler, Loop, 2, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 2);
 
         gate.Open();
-        await plug.Completed.WaitAsync(Wait);
-        await firstWriter.Completed.WaitAsync(Wait);
-        await secondWriter.Completed.WaitAsync(Wait);
+        await plug.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        await firstWriter.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        await secondWriter.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Assert.Equal(2, wal.Calls.Count);
         Assert.Equal([(Loop, 1L, RaftLogType.Proposed), (Loop, 2L, RaftLogType.Proposed)], wal.Calls[1].Rows);
@@ -255,9 +255,9 @@ public sealed class TestFairWalSchedulerReturnGathering
 
         Operation secondBack = Enqueue(scheduler, Loop, 4, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 4);
 
-        await other.Completed.WaitAsync(Wait);
-        await firstBack.Completed.WaitAsync(Wait);
-        await secondBack.Completed.WaitAsync(Wait);
+        await other.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        await firstBack.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        await secondBack.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Assert.Equal(3, wal.Calls.Count);
         Assert.Equal(
@@ -280,7 +280,7 @@ public sealed class TestFairWalSchedulerReturnGathering
         using FairWalScheduler scheduler = NewScheduler(wal, LongWindow, SlowSync);
 
         scheduler.ExpectReturnsForTesting(Loop);
-        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait);
+        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         int writesBefore = wal.Started;
         List<long> completionOrder = [];
@@ -295,8 +295,8 @@ public sealed class TestFairWalSchedulerReturnGathering
 
         Operation propose = Enqueue(scheduler, Loop, 3, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 2, completionOrder);
 
-        RaftWalCompletion markerDone = await marker.Completed.WaitAsync(Wait);
-        RaftWalCompletion proposeDone = await propose.Completed.WaitAsync(Wait);
+        RaftWalCompletion markerDone = await marker.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        RaftWalCompletion proposeDone = await propose.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         WriteCall carried = Assert.Single(wal.Calls.Skip(writesBefore));
         Assert.True(carried.Sync);
@@ -329,11 +329,11 @@ public sealed class TestFairWalSchedulerReturnGathering
         using FairWalScheduler scheduler = NewScheduler(wal, window, SlowSync);
 
         scheduler.ExpectReturnsForTesting(Loop);
-        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait);
+        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
         Assert.Equal(1, scheduler.TotalReturnsAwaited);
 
         Stopwatch held = Stopwatch.StartNew();
-        RaftWalCompletion otherDone = await Propose(scheduler, Other, 100).Completed.WaitAsync(Wait);
+        RaftWalCompletion otherDone = await Propose(scheduler, Other, 100).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
         held.Stop();
 
         Assert.Equal(RaftOperationStatus.Success, otherDone.Status);
@@ -347,13 +347,13 @@ public sealed class TestFairWalSchedulerReturnGathering
 
         // The partition comes back late. Its write completes, and it is not expected back after it,
         // nor after the next one: a miss doubles the returns it has to show first.
-        await Propose(scheduler, Loop, 2).Completed.WaitAsync(Wait);
-        await Propose(scheduler, Loop, 3).Completed.WaitAsync(Wait);
+        await Propose(scheduler, Loop, 2).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        await Propose(scheduler, Loop, 3).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Assert.Equal(1, scheduler.TotalReturnsAwaited);
 
         // So a batch of another partition is not held for it.
-        await Propose(scheduler, Third, 200).Completed.WaitAsync(Wait);
+        await Propose(scheduler, Third, 200).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
         Assert.Equal(1, scheduler.TotalReturnGathers);
     }
 
@@ -372,16 +372,16 @@ public sealed class TestFairWalSchedulerReturnGathering
         using SerializedWal wal = new();
         using FairWalScheduler scheduler = NewScheduler(wal, window, SlowSync);
 
-        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait);
+        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
         Assert.Equal(0, scheduler.GetReturnHistoryForTesting(Loop).MarkerQuickReturns);
 
-        await Enqueue(scheduler, Loop, 2, WALWriteOperationType.LeaderCommit, RaftLogType.Committed, 1).Completed.WaitAsync(Wait);
-        await Propose(scheduler, Loop, 3).Completed.WaitAsync(Wait);
+        await Enqueue(scheduler, Loop, 2, WALWriteOperationType.LeaderCommit, RaftLogType.Committed, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        await Propose(scheduler, Loop, 3).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
         Assert.Equal(1, scheduler.GetReturnHistoryForTesting(Loop).MarkerQuickReturns);
 
-        await Enqueue(scheduler, Loop, 4, WALWriteOperationType.LeaderCommit, RaftLogType.Committed, 3).Completed.WaitAsync(Wait);
+        await Enqueue(scheduler, Loop, 4, WALWriteOperationType.LeaderCommit, RaftLogType.Committed, 3).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
         await Task.Delay(window * 3, TestContext.Current.CancellationToken);
-        await Propose(scheduler, Loop, 5).Completed.WaitAsync(Wait);
+        await Propose(scheduler, Loop, 5).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
         Assert.Equal(0, scheduler.GetReturnHistoryForTesting(Loop).MarkerQuickReturns);
     }
 
@@ -403,7 +403,7 @@ public sealed class TestFairWalSchedulerReturnGathering
 
         scheduler.SetReturnHistoryForTesting(Loop, quickReturns: 0, quickReturnsNeeded: 32, markerQuickReturns: markerQuickReturns, returnScore: returnScore);
 
-        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait);
+        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Assert.Equal(expected ? 1 : 0, scheduler.TotalReturnsAwaited);
     }
@@ -420,7 +420,7 @@ public sealed class TestFairWalSchedulerReturnGathering
         using FairWalScheduler scheduler = NewScheduler(wal, LongWindow, SlowSync);
 
         scheduler.SetReturnHistoryForTesting(Loop, quickReturns: 0, quickReturnsNeeded: 32, markerQuickReturns: 1, returnScore: 0);
-        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait);
+        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
         Assert.Equal(1, scheduler.TotalReturnsAwaited);
 
         int writesBefore = wal.Started;
@@ -434,8 +434,8 @@ public sealed class TestFairWalSchedulerReturnGathering
 
         Operation back = Propose(scheduler, Loop, 2);
 
-        await other.Completed.WaitAsync(Wait);
-        await back.Completed.WaitAsync(Wait);
+        await other.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        await back.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         WriteCall shared = Assert.Single(wal.Calls.Skip(writesBefore));
         Assert.True(shared.Sync);
@@ -459,26 +459,26 @@ public sealed class TestFairWalSchedulerReturnGathering
         using SerializedWal wal = new();
         using FairWalScheduler scheduler = NewScheduler(wal, window, SlowSync);
 
-        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait);
+        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
         Assert.Equal(0, scheduler.GetReturnHistoryForTesting(Loop).ReturnScore);
 
-        await Propose(scheduler, Loop, 2).Completed.WaitAsync(Wait);
+        await Propose(scheduler, Loop, 2).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
         Assert.Equal(2, scheduler.GetReturnHistoryForTesting(Loop).ReturnScore);
 
         await Task.Delay(window * 3, TestContext.Current.CancellationToken);
-        await Propose(scheduler, Loop, 3).Completed.WaitAsync(Wait);
+        await Propose(scheduler, Loop, 3).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
         Assert.Equal(1, scheduler.GetReturnHistoryForTesting(Loop).ReturnScore);
 
         // Quick again (+2), and while its write is held the next one queues behind it.
         using Gate gate = wal.Block(Loop);
         Operation fourth = Propose(scheduler, Loop, 4);
-        await gate.Entered.WaitAsync(Wait);
+        await gate.Entered.WaitAsync(Wait, TestContext.Current.CancellationToken);
         Assert.Equal(3, scheduler.GetReturnHistoryForTesting(Loop).ReturnScore);
 
         Operation fifth = Propose(scheduler, Loop, 5);
         gate.Open();
-        await fourth.Completed.WaitAsync(Wait);
-        await fifth.Completed.WaitAsync(Wait);
+        await fourth.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        await fifth.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         (int quickReturns, _, _, int score) = scheduler.GetReturnHistoryForTesting(Loop);
         Assert.Equal(3, score);
@@ -495,7 +495,7 @@ public sealed class TestFairWalSchedulerReturnGathering
         using FairWalScheduler scheduler = NewScheduler(wal, LongWindow, SlowSync);
 
         scheduler.ExpectReturnsForTesting(Loop);
-        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait);
+        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Operation other = Propose(scheduler, Other, 100);
         await WaitUntil(() => scheduler.TotalReturnGathers == 1);
@@ -503,7 +503,7 @@ public sealed class TestFairWalSchedulerReturnGathering
 
         await Task.Run(scheduler.Stop, TestContext.Current.CancellationToken).WaitAsync(Wait, TestContext.Current.CancellationToken);
 
-        RaftWalCompletion otherDone = await other.Completed.WaitAsync(Wait);
+        RaftWalCompletion otherDone = await other.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
         Assert.Equal(RaftOperationStatus.Success, otherDone.Status);
         Assert.Equal(0, scheduler.GetPartitionDepth(Other));
     }
@@ -555,9 +555,9 @@ public sealed class TestFairWalSchedulerReturnGathering
 
         scheduler.ExpectReturnsForTesting(Loop);
 
-        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait);
-        await Propose(scheduler, Other, 100).Completed.WaitAsync(Wait);
-        await Propose(scheduler, Loop, 2).Completed.WaitAsync(Wait);
+        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        await Propose(scheduler, Other, 100).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        await Propose(scheduler, Loop, 2).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Assert.Equal(3, wal.Calls.Count);
         Assert.Equal(0, scheduler.TotalReturnGathers);
@@ -601,7 +601,7 @@ public sealed class TestFairWalSchedulerReturnGathering
                 {
                     Operation propose = Enqueue(scheduler, partitionId, ++operationId, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, id, completionOrder);
                     expectedOrder.Add(operationId);
-                    Assert.Equal(RaftOperationStatus.Success, (await propose.Completed.WaitAsync(Wait)).Status);
+                    Assert.Equal(RaftOperationStatus.Success, (await propose.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken)).Status);
 
                     // As on the fast path: the marker is enqueued when the propose is durable, and the
                     // next propose follows without waiting for it.
@@ -610,7 +610,7 @@ public sealed class TestFairWalSchedulerReturnGathering
                     lastMarker = marker.Completed;
                 }
 
-                Assert.Equal(RaftOperationStatus.Success, (await lastMarker!.WaitAsync(Wait)).Status);
+                Assert.Equal(RaftOperationStatus.Success, (await lastMarker!.WaitAsync(Wait, TestContext.Current.CancellationToken)).Status);
 
                 lock (completionOrder)
                     Assert.Equal(expectedOrder, completionOrder);

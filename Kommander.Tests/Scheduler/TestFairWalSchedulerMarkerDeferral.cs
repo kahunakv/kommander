@@ -38,11 +38,11 @@ public sealed class TestFairWalSchedulerMarkerDeferral
         using FairWalScheduler scheduler = new(wal, NullLogger<IRaft>.Instance, workerCount: 4, lazyCommitMarkers: true, markerDeferralMs: FairWalScheduler.DefaultMarkerDeferralMs);
         scheduler.Start();
 
-        await Enqueue(scheduler, Lane, 1, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1).Completed.WaitAsync(Wait);
+        await Enqueue(scheduler, Lane, 1, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         using Gate gate = wal.Block(Busy);
         Operation busy = Enqueue(scheduler, Busy, 100, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1);
-        await gate.Entered.WaitAsync(Wait);
+        await gate.Entered.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         int writesBefore = wal.Calls.Count;
         List<long> completionOrder = [];
@@ -57,8 +57,8 @@ public sealed class TestFairWalSchedulerMarkerDeferral
 
         Operation propose = Enqueue(scheduler, Lane, 3, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 2, completionOrder);
 
-        RaftWalCompletion markerDone = await marker.Completed.WaitAsync(Wait);
-        RaftWalCompletion proposeDone = await propose.Completed.WaitAsync(Wait);
+        RaftWalCompletion markerDone = await marker.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        RaftWalCompletion proposeDone = await propose.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         // The other partition is still inside its sync: the lane did not wait for it.
         Assert.False(busy.Completed.IsCompleted);
@@ -74,7 +74,7 @@ public sealed class TestFairWalSchedulerMarkerDeferral
         Assert.Equal(0, scheduler.GetPartitionDepth(Lane));
 
         gate.Open();
-        await busy.Completed.WaitAsync(Wait);
+        await busy.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
     }
 
     /// <summary>
@@ -90,11 +90,11 @@ public sealed class TestFairWalSchedulerMarkerDeferral
         using FairWalScheduler scheduler = new(wal, NullLogger<IRaft>.Instance, workerCount: 4, lazyCommitMarkers: true, markerDeferralMs: FairWalScheduler.DefaultMarkerDeferralMs);
         scheduler.Start();
 
-        await Enqueue(scheduler, Lane, 1, WALWriteOperationType.FollowerAppend, RaftLogType.Proposed, 1).Completed.WaitAsync(Wait);
+        await Enqueue(scheduler, Lane, 1, WALWriteOperationType.FollowerAppend, RaftLogType.Proposed, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         using Gate gate = wal.Block(Busy);
         Operation busy = Enqueue(scheduler, Busy, 100, WALWriteOperationType.FollowerAppend, RaftLogType.Proposed, 1);
-        await gate.Entered.WaitAsync(Wait);
+        await gate.Entered.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         int writesBefore = wal.Calls.Count;
         List<long> completionOrder = [];
@@ -108,8 +108,8 @@ public sealed class TestFairWalSchedulerMarkerDeferral
 
         Operation append = Enqueue(scheduler, Lane, 3, WALWriteOperationType.FollowerAppend, RaftLogType.Proposed, 2, completionOrder);
 
-        RaftWalCompletion noticeDone = await notice.Completed.WaitAsync(Wait);
-        RaftWalCompletion appendDone = await append.Completed.WaitAsync(Wait);
+        RaftWalCompletion noticeDone = await notice.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        RaftWalCompletion appendDone = await append.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Assert.False(busy.Completed.IsCompleted);
 
@@ -124,7 +124,7 @@ public sealed class TestFairWalSchedulerMarkerDeferral
         Assert.Equal(0, scheduler.GetPartitionDepth(Lane));
 
         gate.Open();
-        await busy.Completed.WaitAsync(Wait);
+        await busy.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
     }
 
     /// <summary>
@@ -143,12 +143,12 @@ public sealed class TestFairWalSchedulerMarkerDeferral
 
         using Gate busyGate = wal.Block(Busy);
         Operation busy = Enqueue(scheduler, Busy, 100, WALWriteOperationType.FollowerAppend, RaftLogType.Proposed, 1);
-        await busyGate.Entered.WaitAsync(Wait);
+        await busyGate.Entered.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         // A write of the lane in progress, so that the next append queues behind it.
         using Gate laneGate = wal.Block(Lane);
         Operation first = Enqueue(scheduler, Lane, 1, WALWriteOperationType.FollowerAppend, RaftLogType.Proposed, 1);
-        await laneGate.Entered.WaitAsync(Wait);
+        await laneGate.Entered.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         RaftLog shared = new() { Id = 2, Term = 1, Type = RaftLogType.Proposed, LogType = "test", LogData = [] };
         TaskCompletionSource<RaftWalCompletion> appended = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -164,9 +164,9 @@ public sealed class TestFairWalSchedulerMarkerDeferral
         shared.Type = RaftLogType.Committed;
 
         laneGate.Open();
-        await first.Completed.WaitAsync(Wait);
+        await first.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
-        RaftWalCompletion done = await appended.Task.WaitAsync(Wait);
+        RaftWalCompletion done = await appended.Task.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         // Written while the other partition is still inside its sync, and never held. (Whether its
         // batch syncs is decided from the rows when it is written, which is outside this test.)
@@ -175,7 +175,7 @@ public sealed class TestFairWalSchedulerMarkerDeferral
         Assert.False(busy.Completed.IsCompleted);
 
         busyGate.Open();
-        await busy.Completed.WaitAsync(Wait);
+        await busy.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
     }
 
     /// <summary>
@@ -189,11 +189,11 @@ public sealed class TestFairWalSchedulerMarkerDeferral
         using FairWalScheduler scheduler = new(wal, NullLogger<IRaft>.Instance, workerCount: 4, lazyCommitMarkers: true, markerDeferralMs: FairWalScheduler.DefaultMarkerDeferralMs);
         scheduler.Start();
 
-        await Enqueue(scheduler, Lane, 1, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1).Completed.WaitAsync(Wait);
+        await Enqueue(scheduler, Lane, 1, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         using Gate gate = wal.Block(Busy);
         Operation busy = Enqueue(scheduler, Busy, 100, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1);
-        await gate.Entered.WaitAsync(Wait);
+        await gate.Entered.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Operation marker = Enqueue(scheduler, Lane, 2, WALWriteOperationType.LeaderCommit, RaftLogType.Committed, 1);
         await WaitUntil(() => scheduler.TotalMarkerBatchesDeferred == 1);
@@ -201,8 +201,8 @@ public sealed class TestFairWalSchedulerMarkerDeferral
 
         gate.Open();
 
-        RaftWalCompletion markerDone = await marker.Completed.WaitAsync(Wait);
-        await busy.Completed.WaitAsync(Wait);
+        RaftWalCompletion markerDone = await marker.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        await busy.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Assert.Equal(RaftOperationStatus.Success, markerDone.Status);
         Assert.False(markerDone.Synced);
@@ -224,15 +224,15 @@ public sealed class TestFairWalSchedulerMarkerDeferral
         using FairWalScheduler scheduler = new(wal, NullLogger<IRaft>.Instance, workerCount: 4, lazyCommitMarkers: true, markerDeferralMs: FairWalScheduler.DefaultMarkerDeferralMs);
         scheduler.Start();
 
-        await Enqueue(scheduler, Lane, 1, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1).Completed.WaitAsync(Wait);
+        await Enqueue(scheduler, Lane, 1, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         using Gate first = wal.Block(Busy);
         using Gate second = wal.Block(OtherBusy);
 
         Operation busy = Enqueue(scheduler, Busy, 100, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1);
-        await first.Entered.WaitAsync(Wait);
+        await first.Entered.WaitAsync(Wait, TestContext.Current.CancellationToken);
         Operation otherBusy = Enqueue(scheduler, OtherBusy, 200, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1);
-        await second.Entered.WaitAsync(Wait);
+        await second.Entered.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Operation marker = Enqueue(scheduler, Lane, 2, WALWriteOperationType.LeaderCommit, RaftLogType.Committed, 1);
         await WaitUntil(() => scheduler.TotalMarkerBatchesDeferred == 1);
@@ -242,13 +242,13 @@ public sealed class TestFairWalSchedulerMarkerDeferral
 
         first.Open();
 
-        RaftWalCompletion markerDone = await marker.Completed.WaitAsync(Wait);
+        RaftWalCompletion markerDone = await marker.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
         Assert.Equal(RaftOperationStatus.Success, markerDone.Status);
         Assert.False(otherBusy.Completed.IsCompleted);
 
         second.Open();
-        await busy.Completed.WaitAsync(Wait);
-        await otherBusy.Completed.WaitAsync(Wait);
+        await busy.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        await otherBusy.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
     }
 
     /// <summary>
@@ -262,21 +262,21 @@ public sealed class TestFairWalSchedulerMarkerDeferral
         using FairWalScheduler scheduler = new(wal, NullLogger<IRaft>.Instance, workerCount: 4, lazyCommitMarkers: true, markerDeferralMs: FairWalScheduler.DefaultMarkerDeferralMs);
         scheduler.Start();
 
-        await Enqueue(scheduler, Lane, 1, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1).Completed.WaitAsync(Wait);
+        await Enqueue(scheduler, Lane, 1, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         using Gate gate = wal.Block(Busy);
         Operation busy = Enqueue(scheduler, Busy, 100, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1);
-        await gate.Entered.WaitAsync(Wait);
+        await gate.Entered.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Operation marker = Enqueue(scheduler, Lane, 2, WALWriteOperationType.LeaderCommit, RaftLogType.Committed, 1);
         await WaitUntil(() => scheduler.TotalMarkerBatchesDeferred == 1);
 
         Task stop = Task.Run(scheduler.Stop, TestContext.Current.CancellationToken);
         gate.Open();
-        await stop.WaitAsync(Wait);
+        await stop.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
-        Assert.Equal(RaftOperationStatus.Success, (await marker.Completed.WaitAsync(Wait)).Status);
-        Assert.Equal(RaftOperationStatus.Success, (await busy.Completed.WaitAsync(Wait)).Status);
+        Assert.Equal(RaftOperationStatus.Success, (await marker.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken)).Status);
+        Assert.Equal(RaftOperationStatus.Success, (await busy.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken)).Status);
         Assert.Contains(wal.Calls, call => call.Rows.Contains((Lane, 1L, RaftLogType.Committed)));
     }
 
@@ -291,14 +291,14 @@ public sealed class TestFairWalSchedulerMarkerDeferral
         using FairWalScheduler scheduler = new(wal, NullLogger<IRaft>.Instance, workerCount: 4, lazyCommitMarkers: true);
         scheduler.Start();
 
-        await Enqueue(scheduler, Lane, 1, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1).Completed.WaitAsync(Wait);
+        await Enqueue(scheduler, Lane, 1, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         using Gate gate = wal.Block(Busy);
         Operation busy = Enqueue(scheduler, Busy, 100, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1);
-        await gate.Entered.WaitAsync(Wait);
+        await gate.Entered.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         RaftWalCompletion markerDone =
-            await Enqueue(scheduler, Lane, 2, WALWriteOperationType.LeaderCommit, RaftLogType.Committed, 1).Completed.WaitAsync(Wait);
+            await Enqueue(scheduler, Lane, 2, WALWriteOperationType.LeaderCommit, RaftLogType.Committed, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Assert.Equal(RaftOperationStatus.Success, markerDone.Status);
         Assert.False(markerDone.Synced);
@@ -306,7 +306,7 @@ public sealed class TestFairWalSchedulerMarkerDeferral
         Assert.False(busy.Completed.IsCompleted);
 
         gate.Open();
-        await busy.Completed.WaitAsync(Wait);
+        await busy.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
     }
 
     /// <summary>With no sync in progress the marker write is cheap, and it is written at once.</summary>
@@ -317,10 +317,10 @@ public sealed class TestFairWalSchedulerMarkerDeferral
         using FairWalScheduler scheduler = new(wal, NullLogger<IRaft>.Instance, workerCount: 4, lazyCommitMarkers: true, markerDeferralMs: FairWalScheduler.DefaultMarkerDeferralMs);
         scheduler.Start();
 
-        await Enqueue(scheduler, Lane, 1, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1).Completed.WaitAsync(Wait);
+        await Enqueue(scheduler, Lane, 1, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         RaftWalCompletion markerDone =
-            await Enqueue(scheduler, Lane, 2, WALWriteOperationType.LeaderCommit, RaftLogType.Committed, 1).Completed.WaitAsync(Wait);
+            await Enqueue(scheduler, Lane, 2, WALWriteOperationType.LeaderCommit, RaftLogType.Committed, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Assert.Equal(RaftOperationStatus.Success, markerDone.Status);
         Assert.False(markerDone.Synced);
@@ -348,14 +348,14 @@ public sealed class TestFairWalSchedulerMarkerDeferral
         using FairWalScheduler scheduler = new(wal, NullLogger<IRaft>.Instance, workerCount: 4, lazyCommitMarkers: lazyCommitMarkers, markerDeferralMs: FairWalScheduler.DefaultMarkerDeferralMs);
         scheduler.Start();
 
-        await Enqueue(scheduler, Lane, 1, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1).Completed.WaitAsync(Wait);
+        await Enqueue(scheduler, Lane, 1, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         using Gate gate = wal.Block(Busy);
         Operation busy = Enqueue(scheduler, Busy, 100, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, 1);
-        await gate.Entered.WaitAsync(Wait);
+        await gate.Entered.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         RaftWalCompletion done =
-            await Enqueue(scheduler, Lane, 2, operationType, type, 1, requiresSync: requiresSync).Completed.WaitAsync(Wait);
+            await Enqueue(scheduler, Lane, 2, operationType, type, 1, requiresSync: requiresSync).Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
 
         Assert.Equal(RaftOperationStatus.Success, done.Status);
         Assert.True(done.Synced);
@@ -363,7 +363,7 @@ public sealed class TestFairWalSchedulerMarkerDeferral
         Assert.False(busy.Completed.IsCompleted);
 
         gate.Open();
-        await busy.Completed.WaitAsync(Wait);
+        await busy.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken);
     }
 
     /// <summary>
@@ -400,14 +400,14 @@ public sealed class TestFairWalSchedulerMarkerDeferral
                     // release of the fast path: the two are enqueued one after the other.
                     Operation propose = Enqueue(scheduler, partitionId, ++operationId, WALWriteOperationType.LeaderPropose, RaftLogType.Proposed, id, completionOrder);
                     expectedOrder.Add(operationId);
-                    Assert.Equal(RaftOperationStatus.Success, (await propose.Completed.WaitAsync(Wait)).Status);
+                    Assert.Equal(RaftOperationStatus.Success, (await propose.Completed.WaitAsync(Wait, TestContext.Current.CancellationToken)).Status);
 
                     Operation marker = Enqueue(scheduler, partitionId, ++operationId, WALWriteOperationType.LeaderCommit, RaftLogType.Committed, id, completionOrder);
                     expectedOrder.Add(operationId);
                     lastMarker = marker.Completed;
                 }
 
-                Assert.Equal(RaftOperationStatus.Success, (await lastMarker!.WaitAsync(Wait)).Status);
+                Assert.Equal(RaftOperationStatus.Success, (await lastMarker!.WaitAsync(Wait, TestContext.Current.CancellationToken)).Status);
 
                 lock (completionOrder)
                     Assert.Equal(expectedOrder, completionOrder);
