@@ -1,5 +1,6 @@
 using Kommander.Communication.Memory;
 using Kommander.Data;
+using Kommander.Diagnostics;
 using Kommander.Discovery;
 using Kommander.System;
 using Kommander.Time;
@@ -95,7 +96,14 @@ public sealed class TestSystemPartitionRetentionApi
 
         RaftReplicationResult checkpoint = await manager.ReplicateCheckpoint(partition, ct);
         Assert.True(checkpoint.Success, $"Checkpoint failed: {checkpoint.Status}");
-        Assert.True(wal.GetLastCheckpoint(partition) > protectedDelta);
+        Assert.True(checkpoint.LogIndex > protectedDelta);
+
+        // With WalSingleFsyncCommit (the default) the reply goes out when the propose is durable,
+        // and the CommittedCheckpoint row that GetLastCheckpoint reads is a lazy commit marker
+        // written after it, which the WAL scheduler can defer behind a synced write in progress.
+        // Compaction reads the same row, so wait for it before the pass; the delta markers come
+        // before it in the partition's order and are in the WAL too once it is.
+        await WaitUntilAsync(() => wal.GetLastCheckpoint(partition) >= checkpoint.LogIndex, ct);
 
         manager.SetMinRetainIndex(partition, protectedDelta);
 
@@ -104,5 +112,17 @@ public sealed class TestSystemPartitionRetentionApi
         List<RaftLog> remaining = wal.ReadLogsRange(partition, 1, 1000);
         Assert.Contains(remaining, log => log.Id == protectedDelta);
         Assert.DoesNotContain(remaining, log => log.Id < protectedDelta);
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, CancellationToken ct)
+    {
+        ValueStopwatch stopwatch = ValueStopwatch.StartNew();
+        while (!condition())
+        {
+            if (stopwatch.GetElapsedMilliseconds() >= TestTimeouts.Scale(5_000))
+                throw new TimeoutException("Condition not met within the wait budget.");
+
+            await Task.Delay(10, ct);
+        }
     }
 }
