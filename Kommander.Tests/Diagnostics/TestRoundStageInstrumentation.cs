@@ -39,6 +39,9 @@ public sealed class TestRoundStageInstrumentation
         "leader.resume",
     ];
 
+    /// <summary>The stages that may be negative (see <see cref="RoundStage.WalLeaderReturnGap"/>).</summary>
+    private static readonly string[] SignedStages = ["wal.leader.return_gap", "wal.follower.return_gap"];
+
     /// <summary>The leader-chain stages that run one after the other with the fan-out ahead of the local write.</summary>
     private static readonly string[] SerialChain =
     [
@@ -92,7 +95,9 @@ public sealed class TestRoundStageInstrumentation
 
             Dictionary<string, (long Count, double SumMs)> stages = recorder.Snapshot();
 
-            Assert.Empty(recorder.NegativeStages);
+            // The return gaps are signed by design: negative when the next write was queued before the
+            // previous one ended. Every other stage is an interval.
+            Assert.Empty(recorder.NegativeStages.Where(stage => !SignedStages.Contains(stage)));
 
             Assert.Equal(Calls, stages["leader.round"].Count);
             foreach (string stage in LeaderChain)
@@ -111,6 +116,14 @@ public sealed class TestRoundStageInstrumentation
                 Assert.True(stages.TryGetValue(stage, out (long Count, double SumMs) s) && s.Count >= Calls, $"stage {stage}: {(stages.TryGetValue(stage, out s) ? s.Count : 0)} samples");
 
             Assert.True(stages["transport.dispatch"].Count >= Calls * 2, "at least one append per follower per call");
+
+            // The WAL gaps: on the leader, each call's commit marker and the end of its propose write
+            // are followed by the next call's propose, for every call but the last.
+            Assert.True(stages.TryGetValue("wal.leader.marker_gap", out (long Count, double SumMs) markerGap) && markerGap.Count >= Calls - 1,
+                $"wal.leader.marker_gap: {markerGap.Count} samples");
+            Assert.True(stages.TryGetValue("wal.leader.return_gap", out (long Count, double SumMs) returnGap) && returnGap.Count >= Calls - 1,
+                $"wal.leader.return_gap: {returnGap.Count} samples");
+            Assert.True(stages.ContainsKey("wal.follower.marker_gap"), "the followers' commit notices are followed by the next append");
 
             // Per call, the serial stages are disjoint sub-intervals of the round in series, so their
             // total cannot exceed the round total. The leader's own write runs beside the fan-out and
@@ -213,7 +226,9 @@ public sealed class TestRoundStageInstrumentation
 
             Dictionary<string, (long Count, double SumMs)> stages = recorder.Snapshot();
 
-            Assert.Empty(recorder.NegativeStages);
+            // The return gaps are signed by design: negative when the next write was queued before the
+            // previous one ended. Every other stage is an interval.
+            Assert.Empty(recorder.NegativeStages.Where(stage => !SignedStages.Contains(stage)));
             Assert.Equal(Calls, stages["leader.round"].Count);
             Assert.Equal(Calls, stages["leader.resume"].Count);
             AssertResumeHalvesAddUp(stages);

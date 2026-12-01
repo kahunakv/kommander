@@ -78,6 +78,107 @@ public sealed class TestFairWalSchedulerMarkerDeferral
     }
 
     /// <summary>
+    /// The same on a follower: the leader's commit notice, a marker-only append that arrives while
+    /// another partition syncs, is not written on its own. The partition's next append carries it,
+    /// markers first, and both complete from that write in submission order, as synced. Written on its
+    /// own, the notice held the partition in flight behind the other sync, and the append waited.
+    /// </summary>
+    [Fact]
+    public async Task FollowerMarkersBehindAnotherPartitionsSync_RideTheirPartitionsNextAppend()
+    {
+        using GatedRecordingWal wal = new();
+        using FairWalScheduler scheduler = new(wal, NullLogger<IRaft>.Instance, workerCount: 4, lazyCommitMarkers: true, markerDeferralMs: FairWalScheduler.DefaultMarkerDeferralMs);
+        scheduler.Start();
+
+        await Enqueue(scheduler, Lane, 1, WALWriteOperationType.FollowerAppend, RaftLogType.Proposed, 1).Completed.WaitAsync(Wait);
+
+        using Gate gate = wal.Block(Busy);
+        Operation busy = Enqueue(scheduler, Busy, 100, WALWriteOperationType.FollowerAppend, RaftLogType.Proposed, 1);
+        await gate.Entered.WaitAsync(Wait);
+
+        int writesBefore = wal.Calls.Count;
+        List<long> completionOrder = [];
+
+        Operation notice = Enqueue(scheduler, Lane, 2, WALWriteOperationType.FollowerAppend, RaftLogType.Committed, 1, completionOrder);
+        await WaitUntil(() => scheduler.TotalMarkerBatchesDeferred == 1);
+
+        Assert.False(notice.Completed.IsCompleted);
+        Assert.Equal(writesBefore, wal.Calls.Count);
+        Assert.Equal(1, scheduler.GetPartitionDepth(Lane));
+
+        Operation append = Enqueue(scheduler, Lane, 3, WALWriteOperationType.FollowerAppend, RaftLogType.Proposed, 2, completionOrder);
+
+        RaftWalCompletion noticeDone = await notice.Completed.WaitAsync(Wait);
+        RaftWalCompletion appendDone = await append.Completed.WaitAsync(Wait);
+
+        Assert.False(busy.Completed.IsCompleted);
+
+        WriteCall carried = Assert.Single(wal.Calls.Skip(writesBefore));
+        Assert.True(carried.Sync);
+        Assert.Equal([(Lane, 1L, RaftLogType.Committed), (Lane, 2L, RaftLogType.Proposed)], carried.Rows);
+
+        Assert.Equal(RaftOperationStatus.Success, noticeDone.Status);
+        Assert.Equal(RaftOperationStatus.Success, appendDone.Status);
+        Assert.True(noticeDone.Synced);
+        Assert.Equal([2L, 3L], completionOrder);
+        Assert.Equal(0, scheduler.GetPartitionDepth(Lane));
+
+        gate.Open();
+        await busy.Completed.WaitAsync(Wait);
+    }
+
+    /// <summary>
+    /// What may be held is decided when the operation is enqueued. On an in-process transport a
+    /// follower's queued append shares its logs with the leader, whose commit changes their type to
+    /// <c>Committed</c> in place. The append then looks like a marker batch by the time it is
+    /// drained, behind another partition's sync. It is the row's first write on this follower, and
+    /// it is written at once, not held.
+    /// </summary>
+    [Fact]
+    public async Task FollowerAppendWhoseRowsTurnCommittedAfterItWasEnqueued_IsNotHeld()
+    {
+        using GatedRecordingWal wal = new();
+        using FairWalScheduler scheduler = new(wal, NullLogger<IRaft>.Instance, workerCount: 4, lazyCommitMarkers: true, markerDeferralMs: FairWalScheduler.DefaultMarkerDeferralMs);
+        scheduler.Start();
+
+        using Gate busyGate = wal.Block(Busy);
+        Operation busy = Enqueue(scheduler, Busy, 100, WALWriteOperationType.FollowerAppend, RaftLogType.Proposed, 1);
+        await busyGate.Entered.WaitAsync(Wait);
+
+        // A write of the lane in progress, so that the next append queues behind it.
+        using Gate laneGate = wal.Block(Lane);
+        Operation first = Enqueue(scheduler, Lane, 1, WALWriteOperationType.FollowerAppend, RaftLogType.Proposed, 1);
+        await laneGate.Entered.WaitAsync(Wait);
+
+        RaftLog shared = new() { Id = 2, Term = 1, Type = RaftLogType.Proposed, LogType = "test", LogData = [] };
+        TaskCompletionSource<RaftWalCompletion> appended = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        scheduler.Enqueue(new WALWriteOperation(
+            completion => appended.TrySetResult(completion),
+            2,
+            WALWriteOperationType.FollowerAppend,
+            (Lane, [shared]),
+            logIndex: 2));
+
+        // The leader's commit, on the shared instance.
+        shared.Type = RaftLogType.Committed;
+
+        laneGate.Open();
+        await first.Completed.WaitAsync(Wait);
+
+        RaftWalCompletion done = await appended.Task.WaitAsync(Wait);
+
+        // Written while the other partition is still inside its sync, and never held. (Whether its
+        // batch syncs is decided from the rows when it is written, which is outside this test.)
+        Assert.Equal(RaftOperationStatus.Success, done.Status);
+        Assert.Equal(0, scheduler.TotalMarkerBatchesDeferred);
+        Assert.False(busy.Completed.IsCompleted);
+
+        busyGate.Open();
+        await busy.Completed.WaitAsync(Wait);
+    }
+
+    /// <summary>
     /// A held batch whose partition sends nothing more is written when the sync it stepped around
     /// ends: on its own, sync-off, as it would have been on an idle engine.
     /// </summary>
@@ -230,13 +331,18 @@ public sealed class TestFairWalSchedulerMarkerDeferral
     /// <summary>
     /// What is not a lazy marker batch is never held, whatever the engine is doing: a commit that
     /// must sync (its row is a first durable write), a commit that carries a checkpoint, and every
-    /// commit when the fast path is off.
+    /// commit when the fast path is off. The same for a follower's commit notice: one that carries a
+    /// <c>Committed</c> row the follower never held requires a sync, because the write is the row's
+    /// first durable one.
     /// </summary>
     [Theory]
-    [InlineData(true, true, RaftLogType.Committed)]
-    [InlineData(true, false, RaftLogType.CommittedCheckpoint)]
-    [InlineData(false, false, RaftLogType.Committed)]
-    public async Task CommitsThatMustSync_AreNotHeld(bool lazyCommitMarkers, bool requiresSync, RaftLogType type)
+    [InlineData(WALWriteOperationType.LeaderCommit, true, true, RaftLogType.Committed)]
+    [InlineData(WALWriteOperationType.LeaderCommit, true, false, RaftLogType.CommittedCheckpoint)]
+    [InlineData(WALWriteOperationType.LeaderCommit, false, false, RaftLogType.Committed)]
+    [InlineData(WALWriteOperationType.FollowerAppend, true, true, RaftLogType.Committed)]
+    [InlineData(WALWriteOperationType.FollowerAppend, true, false, RaftLogType.CommittedCheckpoint)]
+    [InlineData(WALWriteOperationType.FollowerAppend, false, false, RaftLogType.Committed)]
+    public async Task CommitsThatMustSync_AreNotHeld(WALWriteOperationType operationType, bool lazyCommitMarkers, bool requiresSync, RaftLogType type)
     {
         using GatedRecordingWal wal = new();
         using FairWalScheduler scheduler = new(wal, NullLogger<IRaft>.Instance, workerCount: 4, lazyCommitMarkers: lazyCommitMarkers, markerDeferralMs: FairWalScheduler.DefaultMarkerDeferralMs);
@@ -249,7 +355,7 @@ public sealed class TestFairWalSchedulerMarkerDeferral
         await gate.Entered.WaitAsync(Wait);
 
         RaftWalCompletion done =
-            await Enqueue(scheduler, Lane, 2, WALWriteOperationType.LeaderCommit, type, 1, requiresSync: requiresSync).Completed.WaitAsync(Wait);
+            await Enqueue(scheduler, Lane, 2, operationType, type, 1, requiresSync: requiresSync).Completed.WaitAsync(Wait);
 
         Assert.Equal(RaftOperationStatus.Success, done.Status);
         Assert.True(done.Synced);

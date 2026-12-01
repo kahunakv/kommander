@@ -149,13 +149,37 @@ entries of 280 B for each proposal, every writer back to back). One sync of thes
 | 1 × 16 | 13.5 to 15.1 ms | 7.9 to 8.0 ms | 1,102 to 1,176 → 1,964 to 2,012 |
 | 4 × 4 | 14.1 ms | 7.0 ms | 1,124 → 2,164 |
 
-**Replicated partitions.** The scheduler learns the pattern from the node's own writes: a partition is
-expected back when its next write follows the end of its synced write on that node. That is so for a
-single-voter partition. With several voters the next proposal follows the quorum, which another node's
-write can complete earlier or later than the local one. The scheduler then finds no pattern and holds
-nothing. A three-node run (one simulated 3 ms device for each node, four partitions) gave the same round
-with the window off and on (7.7 ms, two syncs). The same alternation exists on the nodes of a cluster,
-and the window does not remove it there.
+**Replicated partitions.** The rule above learns from the node's own writes: a partition is expected
+back when its next write follows the end of its synced write on that node. That is so for a single-voter
+partition. With several voters the next proposal follows the quorum, which another node's write can
+complete earlier or later than the local one. One slow return, or one that is queued before the write
+ends, stops a run of quick returns, so that rule almost never holds on a cluster. The partitions of each
+node then stay in two groups that take turns, and a round costs two syncs.
+
+The scheduler therefore has a second rule. A commit marker is enqueued when its proposal is committed:
+on the leader at the quorum, and on a follower when the leader's commit notice arrives, a moment before
+the next append. A partition whose next write follows its commit marker inside the window is written in
+a closed loop through its commits. After its synced write, such a partition is expected back while waits
+for it pay: each return inside the window adds two to a score, each later one takes one, and the rule
+holds while the score is not below zero. A wait that comes saves about one sync, and a wait in vain costs
+at most the window (half a sync), so the waits pay while more than one return in three comes in time.
+
+Measured with `Kommander.Benchmark` on in-process clusters, the in-memory transport and one simulated
+3 ms device for each node (a sync takes about 3.5 ms), 50 entries of 280 B for each proposal. The value
+before the arrow is without the second rule. "Syncs" is the device syncs of one node for each round.
+
+| Nodes | Partitions × writers | Round p50 | Proposals/s | Syncs for each round |
+|---|---|---|---|---|
+| 3 | 4 × 1 | 7.0 → 3.8 to 3.9 ms | 495 → 928 to 937 | 2.0 → 1.1 |
+| 3 | 1 × 16 | 6.9 → 3.7 to 3.9 ms | 2,310 to 2,329 → 3,869 to 3,885 | 2.0 → 1.05 |
+| 3 | 4 × 4 | 13.5 → 5.0 to 5.6 ms | 1,225 to 1,280 → 2,650 to 2,798 | 3.7 → 1.3 |
+| 5 | 4 × 1 | 7.1 → 5.1 ms | 489 to 499 → 714 to 715 | 2.0 → 1.3 |
+| 5 | 1 × 16 | 6.9 → 3.9 ms | 2,292 → 3,578 to 3,594 | 2.0 → 1.1 |
+| 5 | 4 × 4 | 13.6 → 4.5 to 6.5 ms | 1,248 to 1,260 → 2,441 to 2,916 | 3.7 → 1.4 to 1.6 |
+
+On five nodes with four partitions about four waits in ten are in vain: the quorum needs three of five
+writes, so the return after one node's write is more spread. These runs have no network latency, and the
+nodes do not share a disk. A cluster of real machines can differ.
 
 Counters on `FairWalScheduler` show the effect: `TotalSyncBatchesWritten` and `TotalPartitionsBatched`
 (partitions for each sync), `TotalReturnGathers` (batches held), `TotalReturnsAwaited` and
@@ -254,6 +278,18 @@ write also flushes the markers that ride with it.
 
 The number of `walAdapter.Write` calls is two per write in both modes.
 
+**Markers behind a sync.** The engine runs one write at a time, so a sync-off write that is issued while
+another partition's sync is in progress waits for that sync. A marker batch written then holds its
+partition in flight for that time, and the partition's next write waits behind it. With the fast path
+on, the scheduler therefore holds a marker-only batch while a synced write is in progress, for at most
+2 ms. The partition's next batch carries the held markers, or they are written on their own when no sync
+is in progress or the bound passed. This applies to the leader's commit markers and to a follower's
+commit notices. A notice that carries a `Committed` row the follower never held is a first write, and it
+is never held. Nothing on the leader waits for a follower's marker. The follower's own acknowledgement
+of the notice and its apply of the entries come when the marker is written, so a held notice delays
+them by up to one more sync. A follower read under write load waits that much longer. Measured on three
+nodes with four partitions: 491 to 493 proposals/s without the follower hold, 584 to 591 with it.
+
 ---
 
 ## Crash and recovery
@@ -312,8 +348,9 @@ These settings are in `RaftConfiguration.cs`.
   Start around `2` ms and measure. The median does not drop. Idle, sequential and closed-loop load pays no
   wait.
 - The two settings are complementary and can be enabled together.
-- **`WalGroupCommitReturnWindow`** matters when a node writes two or more single-voter partitions back
-  to back, or one such partition from several writers, on RocksDB with sync writes. A sequential writer
+- **`WalGroupCommitReturnWindow`** matters when a node writes two or more partitions back to back, or
+  one partition from several writers, on RocksDB with sync writes: single-voter partitions, and
+  replicated ones whose writers send the next write when the previous one is committed. A sequential writer
   on one partition, a writer that pauses between writes and a single write are not delayed. A wrong guess costs a batch one window, and a timed wait is rounded up
   to about 1 ms. Leave `WalGroupCommitLingerMs` at `0` with it: the linger can wait for partitions that
   the return window already holds.

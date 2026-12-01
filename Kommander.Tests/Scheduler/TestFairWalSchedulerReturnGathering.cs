@@ -357,6 +357,134 @@ public sealed class TestFairWalSchedulerReturnGathering
         Assert.Equal(1, scheduler.TotalReturnGathers);
     }
 
+    // ── Replicated partitions: the marker rule ─────────────────────────────
+
+    /// <summary>
+    /// A marker run starts at a commit marker and ends when the partition's next sync work is
+    /// enqueued. Inside the window it counts as quick; after the window it does not, and the count
+    /// starts over. The run only describes the partition: the marker itself holds nothing.
+    /// </summary>
+    [Fact]
+    public async Task MarkerRun_IsQuickWhenSyncWorkFollowsTheMarkerInsideTheWindow()
+    {
+        TimeSpan window = TimeSpan.FromMilliseconds(250);
+
+        using SerializedWal wal = new();
+        using FairWalScheduler scheduler = NewScheduler(wal, window, SlowSync);
+
+        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait);
+        Assert.Equal(0, scheduler.GetReturnHistoryForTesting(Loop).MarkerQuickReturns);
+
+        await Enqueue(scheduler, Loop, 2, WALWriteOperationType.LeaderCommit, RaftLogType.Committed, 1).Completed.WaitAsync(Wait);
+        await Propose(scheduler, Loop, 3).Completed.WaitAsync(Wait);
+        Assert.Equal(1, scheduler.GetReturnHistoryForTesting(Loop).MarkerQuickReturns);
+
+        await Enqueue(scheduler, Loop, 4, WALWriteOperationType.LeaderCommit, RaftLogType.Committed, 3).Completed.WaitAsync(Wait);
+        await Task.Delay(window * 3, TestContext.Current.CancellationToken);
+        await Propose(scheduler, Loop, 5).Completed.WaitAsync(Wait);
+        Assert.Equal(0, scheduler.GetReturnHistoryForTesting(Loop).MarkerQuickReturns);
+    }
+
+    /// <summary>
+    /// The rule for a replicated partition: after its synced write, a partition is expected back when
+    /// its last marker run was quick and its return score is not below zero, even with no run of
+    /// quick returns (here one that a miss ended, so it needs 32). Without a quick marker run, or
+    /// with a score below zero, it is not.
+    /// </summary>
+    [Theory]
+    [InlineData(0, 0, false)]
+    [InlineData(1, 0, true)]
+    [InlineData(1, -1, false)]
+    [InlineData(3, 16, true)]
+    public async Task ReplicatedPartition_IsExpectedBack_ByItsMarkerRunAndScore(int markerQuickReturns, int returnScore, bool expected)
+    {
+        using SerializedWal wal = new();
+        using FairWalScheduler scheduler = NewScheduler(wal, LongWindow, SlowSync);
+
+        scheduler.SetReturnHistoryForTesting(Loop, quickReturns: 0, quickReturnsNeeded: 32, markerQuickReturns: markerQuickReturns, returnScore: returnScore);
+
+        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait);
+
+        Assert.Equal(expected ? 1 : 0, scheduler.TotalReturnsAwaited);
+    }
+
+    /// <summary>
+    /// A partition that the marker rule expects back holds the next synced write like one with a run
+    /// of quick returns: the batch of another partition waits for it, and the two share one engine
+    /// write. This is what merges the two groups of partitions that take turns on a cluster node.
+    /// </summary>
+    [Fact]
+    public async Task PartitionExpectedByTheMarkerRule_HoldsTheNextSyncedWrite_UntilItIsBack()
+    {
+        using SerializedWal wal = new();
+        using FairWalScheduler scheduler = NewScheduler(wal, LongWindow, SlowSync);
+
+        scheduler.SetReturnHistoryForTesting(Loop, quickReturns: 0, quickReturnsNeeded: 32, markerQuickReturns: 1, returnScore: 0);
+        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait);
+        Assert.Equal(1, scheduler.TotalReturnsAwaited);
+
+        int writesBefore = wal.Started;
+
+        Operation other = Propose(scheduler, Other, 100);
+        await WaitUntil(() => scheduler.TotalReturnGathers == 1);
+
+        await Task.Delay(50, TestContext.Current.CancellationToken);
+        Assert.False(other.Completed.IsCompleted);
+        Assert.Equal(writesBefore, wal.Started);
+
+        Operation back = Propose(scheduler, Loop, 2);
+
+        await other.Completed.WaitAsync(Wait);
+        await back.Completed.WaitAsync(Wait);
+
+        WriteCall shared = Assert.Single(wal.Calls.Skip(writesBefore));
+        Assert.True(shared.Sync);
+        Assert.Equal(
+            [(Loop, 2L, RaftLogType.Proposed), (Other, 100L, RaftLogType.Proposed)],
+            shared.Rows.OrderBy(row => row.PartitionId).ToList());
+        Assert.Equal(0, scheduler.TotalReturnsMissed);
+    }
+
+    /// <summary>
+    /// The return score: a return inside the window after the end of the write adds two, a later one
+    /// takes one, and a return that was queued before the write ended changes nothing (on a
+    /// replicated partition it came early and cost no wait), though it still ends the run of quick
+    /// returns.
+    /// </summary>
+    [Fact]
+    public async Task ReturnScore_CountsQuickAndSlowReturns_AndIgnoresOneQueuedBeforeTheWriteEnded()
+    {
+        TimeSpan window = TimeSpan.FromMilliseconds(250);
+
+        using SerializedWal wal = new();
+        using FairWalScheduler scheduler = NewScheduler(wal, window, SlowSync);
+
+        await Propose(scheduler, Loop, 1).Completed.WaitAsync(Wait);
+        Assert.Equal(0, scheduler.GetReturnHistoryForTesting(Loop).ReturnScore);
+
+        await Propose(scheduler, Loop, 2).Completed.WaitAsync(Wait);
+        Assert.Equal(2, scheduler.GetReturnHistoryForTesting(Loop).ReturnScore);
+
+        await Task.Delay(window * 3, TestContext.Current.CancellationToken);
+        await Propose(scheduler, Loop, 3).Completed.WaitAsync(Wait);
+        Assert.Equal(1, scheduler.GetReturnHistoryForTesting(Loop).ReturnScore);
+
+        // Quick again (+2), and while its write is held the next one queues behind it.
+        using Gate gate = wal.Block(Loop);
+        Operation fourth = Propose(scheduler, Loop, 4);
+        await gate.Entered.WaitAsync(Wait);
+        Assert.Equal(3, scheduler.GetReturnHistoryForTesting(Loop).ReturnScore);
+
+        Operation fifth = Propose(scheduler, Loop, 5);
+        gate.Open();
+        await fourth.Completed.WaitAsync(Wait);
+        await fifth.Completed.WaitAsync(Wait);
+
+        (int quickReturns, _, _, int score) = scheduler.GetReturnHistoryForTesting(Loop);
+        Assert.Equal(3, score);
+        Assert.Equal(0, quickReturns);
+    }
+
     // ── Shutdown ───────────────────────────────────────────────────────────
 
     /// <summary>A stop request ends a hold: the held batch is written and the scheduler stops.</summary>

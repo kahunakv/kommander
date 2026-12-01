@@ -166,7 +166,8 @@ WalSchedulerStats? walStats = calls == 0 ? null : new(
     (double)walDelta.ReturnGathers / calls,
     walDelta.ReturnsAwaited,
     walDelta.ReturnsMissed,
-    walDelta.GatherHandoffs);
+    walDelta.GatherHandoffs,
+    (double)walDelta.DeviceSyncs / calls);
 
 string version = typeof(RaftManager).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
     ?? typeof(RaftManager).Assembly.GetName().Version?.ToString()
@@ -272,10 +273,11 @@ static WalCounters SnapshotWal(BenchmarkCluster cluster)
             total.ReturnGathers + scheduler.TotalReturnGathers,
             total.ReturnsAwaited + scheduler.TotalReturnsAwaited,
             total.ReturnsMissed + scheduler.TotalReturnsMissed,
-            total.GatherHandoffs + scheduler.TotalGatherHandoffs);
+            total.GatherHandoffs + scheduler.TotalGatherHandoffs,
+            0);
     }
 
-    return total;
+    return total with { DeviceSyncs = SimulatedDiskWal.TotalSyncs };
 }
 
 static CountingCommunication.TrafficSnapshot Add(CountingCommunication.TrafficSnapshot a, CountingCommunication.TrafficSnapshot b) =>
@@ -290,7 +292,8 @@ readonly record struct WalCounters(
     long ReturnGathers,
     long ReturnsAwaited,
     long ReturnsMissed,
-    long GatherHandoffs)
+    long GatherHandoffs,
+    long DeviceSyncs)
 {
     public static WalCounters operator -(WalCounters a, WalCounters b) => new(
         a.Writes - b.Writes,
@@ -300,5 +303,6 @@ readonly record struct WalCounters(
         a.ReturnGathers - b.ReturnGathers,
         a.ReturnsAwaited - b.ReturnsAwaited,
         a.ReturnsMissed - b.ReturnsMissed,
-        a.GatherHandoffs - b.GatherHandoffs);
+        a.GatherHandoffs - b.GatherHandoffs,
+        a.DeviceSyncs - b.DeviceSyncs);
 }

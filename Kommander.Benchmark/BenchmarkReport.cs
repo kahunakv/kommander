@@ -71,6 +71,10 @@ public sealed record CostStats(
 /// <param name="ReturnsAwaited">Times a partition was expected back after a synced write.</param>
 /// <param name="ReturnsMissed">Times an expected partition did not come inside the window.</param>
 /// <param name="GatherHandoffs">Times a worker gave its partitions to the gathering worker.</param>
+/// <param name="DeviceSyncsPerProposal">
+/// With <c>--sim-sync-ms</c>: syncs the simulated devices ran, summed over the nodes. Calls that
+/// queue on a device together share one of them, so this is the real sync count. 0 otherwise.
+/// </param>
 public sealed record WalSchedulerStats(
     double WritesPerProposal,
     double SyncedWritesPerProposal,
@@ -79,7 +83,8 @@ public sealed record WalSchedulerStats(
     double ReturnGathersPerProposal,
     long ReturnsAwaited,
     long ReturnsMissed,
-    long GatherHandoffs);
+    long GatherHandoffs,
+    double DeviceSyncsPerProposal = 0);
 
 /// <summary>One benchmark arm's result: one JSON line.</summary>
 public sealed record BenchmarkResult(
@@ -146,6 +151,8 @@ public static class BenchmarkReport
         if (r.WalScheduler is { } wal)
         {
             sb.AppendLine(Inv($"  WAL        : {wal.WritesPerProposal:0.00} engine writes/proposal ({wal.SyncedWritesPerProposal:0.00} synced), {wal.PartitionsPerWrite:0.00} partitions/write, {wal.MarkerBatchesHeldPerProposal:0.00} marker batches held/proposal"));
+            if (c.SimSyncMs > 0)
+                sb.AppendLine(Inv($"  WAL device : {wal.DeviceSyncsPerProposal:0.000} device syncs/proposal over {c.Nodes} nodes ({wal.DeviceSyncsPerProposal / c.Nodes:0.000} per node)"));
             sb.AppendLine(Inv($"  WAL gather : {wal.ReturnGathersPerProposal:0.00} holds/proposal, {wal.ReturnsAwaited:N0} returns awaited, {wal.ReturnsMissed:N0} missed, {wal.GatherHandoffs:N0} handed over"));
         }
 
@@ -163,7 +170,8 @@ public static class BenchmarkReport
             foreach (string name in RoundStageInstrumentation.AllStageNames)
             {
                 // The halves of leader.resume are listed under it, not at the end where the enum has them.
-                if (resumeHalves.Contains(name))
+                // The WAL gaps are not round stages; they get their own block below.
+                if (resumeHalves.Contains(name) || GapStages.Contains(name))
                     continue;
 
                 AppendStage(sb, stages, name, name);
@@ -187,10 +195,31 @@ public static class BenchmarkReport
             double chainSum = chain.Sum(n => stages.TryGetValue(n, out StageStats? s) ? s.MeanMs : 0);
             if (stages.TryGetValue("leader.round", out StageStats? round))
                 sb.AppendLine(Inv($"    leader chain sum {chainSum:0.000} ms of round {round.MeanMs:0.000} ms (rest: gateway and waiter registration)"));
+
+            if (GapStages.Any(stages.ContainsKey))
+            {
+                sb.AppendLine();
+                sb.AppendLine("  WAL gaps to the partition's next sync work (ms; return_gap < 0 = queued before the write ended):");
+
+                foreach (string name in GapStages)
+                {
+                    if (stages.TryGetValue(name, out StageStats? s))
+                        sb.AppendLine(Inv($"    {name,-24} n={s.Count,9:N0}  p10={s.P10Ms,8:0.000}  p50={s.P50Ms,8:0.000}  p90={s.P90Ms,8:0.000}  p99={s.P99Ms,8:0.000}"));
+                }
+            }
         }
 
         return sb.ToString();
     }
+
+    /// <summary>The WAL gap stages (<see cref="RoundStage.WalLeaderMarkerGap"/> and the three after it), in enum order.</summary>
+    private static readonly string[] GapStages =
+    [
+        RoundStageInstrumentation.StageName(RoundStage.WalLeaderMarkerGap),
+        RoundStageInstrumentation.StageName(RoundStage.WalFollowerMarkerGap),
+        RoundStageInstrumentation.StageName(RoundStage.WalLeaderReturnGap),
+        RoundStageInstrumentation.StageName(RoundStage.WalFollowerReturnGap),
+    ];
 
     private static void AppendStage(StringBuilder sb, Dictionary<string, StageStats> stages, string name, string shown)
     {

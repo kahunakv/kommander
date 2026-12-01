@@ -143,6 +143,8 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
     /// more work then waited for a write its own next proposal was meant to carry, and was released
     /// only by the bound: measured on one, the deferral cut the round from 8.9 ms to 5.9 ms and
     /// still lost a third of the throughput.
+    /// <para>A follower's commit notice is held under the same bound. Nothing on the leader waits
+    /// for it; the follower's own ack and apply do, which <see cref="TryDeferMarkerBatch"/> weighs.</para>
     /// </summary>
     private readonly long markerDeferralTicks;
 
@@ -198,6 +200,24 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
 
     /// <summary>Expected returns that came, in a row, after which one earlier miss is forgiven (the need halves).</summary>
     private const int ReturnsToForgiveMiss = 8;
+
+    /// <summary>
+    /// What a return inside the window adds to <see cref="PartitionState.ReturnScore"/>, against
+    /// <see cref="ReturnScoreMiss"/> for a later one. A return that is waited for and comes saves its
+    /// partition about one sync; a wait in vain costs the held batch at most the window, which is at
+    /// most half a sync. Waiting pays while more than one return in three comes inside the window,
+    /// and at two to one the score stays at or above zero exactly then.
+    /// </summary>
+    private const int ReturnScoreHit = 2;
+
+    /// <summary>What a return after the window takes from <see cref="PartitionState.ReturnScore"/>; see <see cref="ReturnScoreHit"/>.</summary>
+    private const int ReturnScoreMiss = 1;
+
+    /// <summary>
+    /// Bound of <see cref="PartitionState.ReturnScore"/> in both directions: after a change of pace, at
+    /// most this many slow returns stop the waits, and half as many quick ones start them again.
+    /// </summary>
+    private const int MaxReturnScore = 16;
 
     /// <summary>
     /// True when this scheduler gathers returning partitions: the store serializes its synced writes
@@ -327,6 +347,39 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
     }
 
     /// <summary>
+    /// Test seam: sets the parts of a partition's return history that are given, so a test can put
+    /// it in a state that real rounds reach only by timing (for example a run of quick returns that a
+    /// miss ended, beside a quick marker run).
+    /// </summary>
+    internal void SetReturnHistoryForTesting(
+        int partitionId,
+        int? quickReturns = null,
+        int? quickReturnsNeeded = null,
+        int? markerQuickReturns = null,
+        int? returnScore = null)
+    {
+        PartitionState state = _partitions.GetOrAdd(partitionId, static (_, source) => new PartitionState(source), tickSource);
+
+        lock (state.Lock)
+        {
+            state.QuickReturns = quickReturns ?? state.QuickReturns;
+            state.QuickReturnsNeeded = quickReturnsNeeded ?? state.QuickReturnsNeeded;
+            state.MarkerQuickReturns = markerQuickReturns ?? state.MarkerQuickReturns;
+            state.ReturnScore = returnScore ?? state.ReturnScore;
+        }
+    }
+
+    /// <summary>Test seam: a partition's return history, read under its lock.</summary>
+    internal (int QuickReturns, int QuickReturnsNeeded, int MarkerQuickReturns, int ReturnScore) GetReturnHistoryForTesting(int partitionId)
+    {
+        if (!_partitions.TryGetValue(partitionId, out PartitionState? state))
+            return (0, 1, 0, 0);
+
+        lock (state.Lock)
+            return (state.QuickReturns, state.QuickReturnsNeeded, state.MarkerQuickReturns, state.ReturnScore);
+    }
+
+    /// <summary>
     /// Test-only: receives a Write event per operation after a successful batch write, and a Truncate
     /// event after a successful proposed-tail truncation, so the TLA+ trace validator can keep its
     /// model of the disk in step with this store (see <see cref="Diagnostics.IWalTraceSink"/>).
@@ -440,6 +493,37 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
         public bool AwaitedQueued;
 
         /// <summary>
+        /// Enqueue tick of the first lazy commit marker since the partition's sync work last caught up
+        /// with its markers, or 0: the start of a marker run (<see cref="NoteMarker"/>).
+        /// </summary>
+        public long LastMarkerTicks;
+
+        /// <summary>Markers enqueued since <see cref="LastMarkerTicks"/> was set: one for each committed proposal.</summary>
+        public int MarkerOps;
+
+        /// <summary>
+        /// Operations with sync work enqueued since <see cref="LastMarkerTicks"/> was set. The run
+        /// ends when there are as many as <see cref="MarkerOps"/>: each writer whose proposal was
+        /// committed sent its next one. The same rule as <see cref="BackSyncOps"/>, for the same reason.
+        /// </summary>
+        public int MarkerBackOps;
+
+        /// <summary>
+        /// Marker runs that ended inside the window, in a row. Not zero means the partition's sync work
+        /// follows its commit markers at once: it is written in a closed loop through its commits, on
+        /// one node or on a cluster. See <see cref="ExpectedBackAfterSyncedWrite"/>.
+        /// </summary>
+        public int MarkerQuickReturns;
+
+        /// <summary>
+        /// Whether waiting for this partition after its synced write has paid lately: +<see cref="ReturnScoreHit"/>
+        /// for each return inside the window after the end of the write, -<see cref="ReturnScoreMiss"/>
+        /// for each later one, between -<see cref="MaxReturnScore"/> and +<see cref="MaxReturnScore"/>.
+        /// A return already queued when the write ended changes nothing. See <see cref="ExpectedBackAfterSyncedWrite"/>.
+        /// </summary>
+        public int ReturnScore;
+
+        /// <summary>
         /// Returns inside the window, in a row. The evidence that the partition is written in a closed
         /// loop: its next write is caused by the completion of the previous one.
         /// </summary>
@@ -454,6 +538,24 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
 
         /// <summary>Expected returns that came since the last miss; see <see cref="ReturnsToForgiveMiss"/>.</summary>
         public int ReturnsSinceMiss;
+
+        /// <summary>
+        /// Gap measurement, written only while round stages are active (see <see cref="NoteGapsOnEnqueue"/>):
+        /// the enqueue tick of the first lazy commit marker since the partition's last sync work, or 0.
+        /// </summary>
+        public long GapMarkerTicks;
+
+        /// <summary>True when the marker of <see cref="GapMarkerTicks"/> is a follower's.</summary>
+        public bool GapMarkerFollower;
+
+        /// <summary>
+        /// Gap measurement: the end tick of the last synced write that carried sync work of the
+        /// partition, until the partition's next sync work is enqueued; or 0. See <see cref="NoteGapsOnSyncedWrite"/>.
+        /// </summary>
+        public long GapWriteDoneTicks;
+
+        /// <summary>True when the sync work of the write of <see cref="GapWriteDoneTicks"/> is a follower's.</summary>
+        public bool GapWriteFollower;
 
         /// <summary>
         /// <see cref="WALWriteOperation.EnqueueTicks"/> of the oldest operation in the batch a worker is
@@ -763,11 +865,26 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
             state.Ops.Enqueue(operation);
             state.Depth++;
 
-            if (returnGathering && CountsAsSyncWork(operation))
+            bool gapStages = RoundStageInstrumentation.IsActive;
+
+            if ((returnGathering || gapStages) && CountsAsSyncWork(operation))
             {
                 operation.CountsAsSyncWork = true;
-                lastAwaitedReturned = NoteReturn(state, operation.EnqueueTicks);
+
+                if (returnGathering)
+                    lastAwaitedReturned = NoteReturn(state, operation.EnqueueTicks);
             }
+
+            // Classified here, once, for the reason WALWriteOperation.LazyMarker gives.
+            if (markerDeferralTicks > 0 || returnGathering || gapStages)
+                operation.LazyMarker = IsLazyMarker(operation);
+
+            // A commit marker tells whether the partition is written in a closed loop through its commits.
+            if (returnGathering && operation.LazyMarker)
+                NoteMarker(state, operation.EnqueueTicks);
+
+            if (gapStages)
+                NoteGapsOnEnqueue(state, operation);
 
             // Increment AFTER Depth++: the interlocked full fence orders the two stores, so a
             // linger gate that observes the new queued count also observes the new depth and
@@ -1249,13 +1366,16 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
     /// </list>
     ///
     /// <para><b>Who is expected back.</b> A partition whose last returns were inside the window
-    /// (<see cref="PartitionState.QuickReturns"/>); see <see cref="NoteSyncedWriteDone"/>. It is back
+    /// (<see cref="PartitionState.QuickReturns"/>), or, on a replicated partition, one whose sync work
+    /// follows its commit markers at once and for which waiting has paid lately; see
+    /// <see cref="ExpectedBackAfterSyncedWrite"/>. It is back
     /// when as many operations were enqueued for it as its last synced write carried
     /// (<see cref="NoteReturn"/>), so several writers on one partition are gathered like several
     /// partitions. A partition that sends one write and stops is never waited for. A partition that was waited for and did
-    /// not come is not expected again until it has returned at once several times in a row, twice
-    /// as many after each miss (<see cref="ExpireAwaitedReturns"/>), so a wrong guess costs one
-    /// window and then less and less often.</para>
+    /// not come is not expected again by the first rule until it has returned at once several times
+    /// in a row, twice as many after each miss (<see cref="ExpireAwaitedReturns"/>), so a wrong guess
+    /// costs one window and then less and less often. The second rule stops when fewer than one
+    /// return in three comes inside the window (<see cref="ReturnScoreHit"/>).</para>
     ///
     /// <para><b>Bounds.</b> The window is half of the usual synced write and at most the configured
     /// bound (<see cref="ReturnWindowTicks"/>): a wait never costs more than half of what it can
@@ -1505,6 +1625,8 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
                     state.AwaitedQueued = false;
                     Interlocked.Decrement(ref _awaitedReturns);
 
+                    // The return score is not charged here: the late return, when it comes, is
+                    // counted against it in NoteReturn, and a partition that stopped writing owes nothing.
                     if (missed)
                     {
                         state.QuickReturns = 0;
@@ -1564,7 +1686,8 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
     /// Records, under the partition lock, that sync work was enqueued for a partition. When that makes
     /// as many operations as the partition's last synced write carried, the partition is back. Returns
     /// true when it was the last partition a gathering worker waited for; the caller then signals
-    /// that worker once it has released the lock.
+    /// that worker once it has released the lock. Also ends the partition's marker run when this
+    /// operation catches up with its markers (see <see cref="NoteMarker"/>).
     ///
     /// <para><b>All of them, not the first.</b> With several writers on one partition, each sends
     /// its next operation when its own previous one is acknowledged. A partition that counted as back
@@ -1573,10 +1696,28 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
     /// partition.</para>
     ///
     /// <para>A return inside the window adds to the partition's run of quick returns; a later one
-    /// ends the run, and the partition is not waited for until it has a new one.</para>
+    /// ends the run. Either one moves its return score (<see cref="PartitionState.ReturnScore"/>).
+    /// The partition is not waited for until one of the two says so again
+    /// (<see cref="ExpectedBackAfterSyncedWrite"/>).</para>
     /// </summary>
     private bool NoteReturn(PartitionState state, long nowTicks)
     {
+        long window = ReturnWindowTicks();
+
+        // The marker run ends when each committed proposal sent its next one.
+        if (state.LastMarkerTicks != 0 && ++state.MarkerBackOps >= state.MarkerOps)
+        {
+            if (window > 0 && nowTicks - state.LastMarkerTicks <= window)
+            {
+                if (state.MarkerQuickReturns < MaxQuickReturnsNeeded)
+                    state.MarkerQuickReturns++;
+            }
+            else
+                state.MarkerQuickReturns = 0;
+
+            state.LastMarkerTicks = 0;
+        }
+
         long doneTicks = state.LastSyncDoneTicks;
 
         // Nothing is out: the partition is back already, or no synced write of it has ended yet.
@@ -1589,15 +1730,18 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
 
         state.LastSyncDoneTicks = 0;
 
-        long window = ReturnWindowTicks();
-
         if (window > 0 && nowTicks - doneTicks <= window)
         {
             if (state.QuickReturns < MaxQuickReturnsNeeded)
                 state.QuickReturns++;
+
+            state.ReturnScore = Math.Min(state.ReturnScore + ReturnScoreHit, MaxReturnScore);
         }
         else
+        {
             state.QuickReturns = 0;
+            state.ReturnScore = Math.Max(state.ReturnScore - ReturnScoreMiss, -MaxReturnScore);
+        }
 
         if (!state.AwaitedReturn)
             return false;
@@ -1615,9 +1759,76 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
     }
 
     /// <summary>
+    /// Records, under the partition lock, that a lazy commit marker was enqueued for a partition: the
+    /// start of a marker run, or one more marker in the run in progress. The run ends in
+    /// <see cref="NoteReturn"/> when as many operations with sync work were enqueued as markers; one
+    /// that ended inside the window adds to <see cref="PartitionState.MarkerQuickReturns"/>. A run still
+    /// open when a marker comes after the window did not end in time, and the count starts over.
+    ///
+    /// <para><b>Why the marker.</b> A commit marker is enqueued when its proposal is committed: on the
+    /// leader at the quorum, just before it answers the proposer, and on a follower when the leader's
+    /// commit notice arrives, a moment before the next append. A partition whose sync work follows its
+    /// markers at once is written in a closed loop through its commits. Measured on three and five
+    /// nodes with a simulated device: 0.03 ms from the marker to the next sync work at the median,
+    /// about 0.1 ms at p90, against a window of 1 ms. The gap from the end of the synced write, which
+    /// the quick returns measure, was spread over several syncs on the same runs, because the next
+    /// proposal follows the quorum and not this node's write.</para>
+    ///
+    /// <para>The run only describes the partition. It never makes the partition expected back by
+    /// itself: an expectation from the marker was tried, and it merged each partition with its own
+    /// next append and nothing else, because the batches split before the markers arrive.</para>
+    /// </summary>
+    private void NoteMarker(PartitionState state, long nowTicks)
+    {
+        long window = ReturnWindowTicks();
+
+        if (state.LastMarkerTicks != 0 && (window == 0 || nowTicks - state.LastMarkerTicks > window))
+        {
+            state.MarkerQuickReturns = 0;
+            state.LastMarkerTicks = 0;
+        }
+
+        if (state.LastMarkerTicks == 0)
+        {
+            state.LastMarkerTicks = nowTicks;
+            state.MarkerOps = 0;
+            state.MarkerBackOps = 0;
+        }
+
+        state.MarkerOps++;
+    }
+
+    /// <summary>
+    /// True when a partition whose sync work a synced write carried is expected back after that write
+    /// ends, so that a worker holds the next batch for it. Read under the partition lock.
+    ///
+    /// <para><b>Two ways in.</b> Its last returns came inside the window, enough of them in a row
+    /// (<see cref="PartitionState.QuickReturns"/>): the rule for a single voter, whose own write is the
+    /// quorum, so the next proposal follows the end of the write. Or its sync work follows its commit
+    /// markers at once (<see cref="PartitionState.MarkerQuickReturns"/>) and waiting for it has paid
+    /// lately (<see cref="PartitionState.ReturnScore"/> not below zero): the rule for a replicated
+    /// partition.</para>
+    ///
+    /// <para><b>Why the second.</b> On a replicated partition the next proposal follows the quorum,
+    /// which another node's write can make earlier or later than this one's. One slow return, or one
+    /// that is already queued when the write ends, ends a run of quick returns, so the first rule
+    /// almost never holds there. Nobody is then waited for, the nodes stay in two groups that take
+    /// turns, and a round costs two syncs. Once waits do start, the groups merge and most returns come
+    /// inside the window. Measured on three nodes, four partitions, a simulated device: the round fell
+    /// from two syncs to about one (p50 6.8 ms to 3.9 ms) with about one wait in ten in vain. The
+    /// score keeps the waits only while they pay; see <see cref="ReturnScoreHit"/>.</para>
+    ///
+    /// <para>A sequential writer with a pause, and a one-off write, have no quick marker run and
+    /// no run of quick returns, so they are not waited for.</para>
+    /// </summary>
+    private static bool ExpectedBackAfterSyncedWrite(PartitionState state) =>
+        state.QuickReturns >= state.QuickReturnsNeeded
+        || (state.MarkerQuickReturns > 0 && state.ReturnScore >= 0);
+
+    /// <summary>
     /// Records, under the partition lock and before any completion of the batch fires, that a synced
     /// write that carried sync work of a partition ended, and decides whether the partition is
-    /// expected back. Returns true when it is.
+    /// expected back (<see cref="ExpectedBackAfterSyncedWrite"/>). Returns true when it is.
     ///
     /// <para><b>Before the completions</b>, because a completion is what makes the partition come
     /// back: stamped after, the return could be enqueued first and would be measured against the
@@ -1629,9 +1840,10 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
     /// returning ones then go out together.</para>
     ///
     /// <para>A partition whose earlier write is still not all back when this one ends does not write
-    /// in a closed loop at this pace: its run of quick returns ends here. A partition whose batch
-    /// carried only markers or metadata is not in a write loop here, and its stamp is left
-    /// alone.</para>
+    /// in a closed loop at this pace: its run of quick returns ends here. Its return score does not
+    /// move: on a replicated partition this is a return that came before the write ended, which cost
+    /// no wait. A partition whose batch carried only markers or metadata is not in a write loop here,
+    /// and its stamp is left alone.</para>
     /// </summary>
     private bool NoteSyncedWriteDone(int partitionId, PartitionState state, List<WALWriteOperation> pidBatch, long doneAtTicks, long window)
     {
@@ -1653,7 +1865,7 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
         state.DoneSyncOps = carriedSyncOps;
         state.BackSyncOps = 0;
 
-        bool expected = window > 0 && state.QuickReturns >= state.QuickReturnsNeeded;
+        bool expected = window > 0 && ExpectedBackAfterSyncedWrite(state);
 
         if (state.AwaitedReturn)
         {
@@ -1723,6 +1935,101 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
 #endif
 
         return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="op"/> is a commit marker that the single-fsync fast path writes
+    /// sync-off: a leader commit or a follower append whose rows are all per-entry <c>Committed</c>
+    /// markers and that does not require a sync. A follower append requires a sync when it carries a
+    /// <c>Committed</c> row the follower never held, because that write is the row's first durable
+    /// one (<see cref="WALWriteOperation.RequiresSync"/>).
+    /// </summary>
+    private bool IsLazyMarker(WALWriteOperation op) =>
+        lazyCommitMarkers
+        && op.Type is WALWriteOperationType.LeaderCommit or WALWriteOperationType.FollowerAppend
+        && !op.RequiresSync
+        && AllCommittedMarkers(op.Logs.Logs);
+
+    // ── Gap measurement (opt-in, round stages) ─────────────────────────────
+
+    /// <summary>
+    /// Records, under the partition lock and only while round stages are active, the gaps that end at
+    /// this enqueue: from the partition's last lazy commit marker (<see cref="RoundStage.WalLeaderMarkerGap"/>,
+    /// <see cref="RoundStage.WalFollowerMarkerGap"/>) and from the end of its last synced write
+    /// (<see cref="RoundStage.WalLeaderReturnGap"/>, <see cref="RoundStage.WalFollowerReturnGap"/>),
+    /// when the operation is sync work. A marker starts a marker gap.
+    ///
+    /// <para>The measurement exists to compare the two signals a scheduler can use to expect a
+    /// partition back. The end of the write is what return gathering uses; on a replicated partition
+    /// the next proposal follows the quorum, and the commit marker is enqueued at the quorum. It
+    /// never changes what is written or when.</para>
+    /// </summary>
+    private void NoteGapsOnEnqueue(PartitionState state, WALWriteOperation op)
+    {
+        if (op.CountsAsSyncWork)
+        {
+            if (state.GapMarkerTicks != 0)
+            {
+                RoundStageInstrumentation.RecordMs(
+                    state.GapMarkerFollower ? RoundStage.WalFollowerMarkerGap : RoundStage.WalLeaderMarkerGap,
+                    (op.EnqueueTicks - state.GapMarkerTicks) * 1000.0 / tickSource.Frequency);
+                state.GapMarkerTicks = 0;
+            }
+
+            if (state.GapWriteDoneTicks != 0)
+            {
+                RoundStageInstrumentation.RecordMs(
+                    state.GapWriteFollower ? RoundStage.WalFollowerReturnGap : RoundStage.WalLeaderReturnGap,
+                    (op.EnqueueTicks - state.GapWriteDoneTicks) * 1000.0 / tickSource.Frequency);
+                state.GapWriteDoneTicks = 0;
+            }
+
+            return;
+        }
+
+        if (state.GapMarkerTicks == 0 && op.LazyMarker)
+        {
+            state.GapMarkerTicks = op.EnqueueTicks;
+            state.GapMarkerFollower = op.Type == WALWriteOperationType.FollowerAppend;
+        }
+    }
+
+    /// <summary>
+    /// Records, under the partition lock and before any completion of the batch fires, the end of a
+    /// synced write that carried sync work of the partition, for the return gap of
+    /// <see cref="NoteGapsOnEnqueue"/>. When the partition's next sync work is queued already (it was
+    /// enqueued while the write was in progress), the gap is recorded here, negative, because return
+    /// gathering cannot see such a return.
+    /// </summary>
+    private void NoteGapsOnSyncedWrite(PartitionState state, List<WALWriteOperation> pidBatch, long doneAtTicks)
+    {
+        WALWriteOperation? carried = null;
+
+        foreach (WALWriteOperation op in pidBatch)
+        {
+            if (op.CountsAsSyncWork)
+                carried = op;
+        }
+
+        if (carried is null)
+            return;
+
+        bool follower = carried.Type == WALWriteOperationType.FollowerAppend;
+
+        foreach (WALWriteOperation queued in state.Ops)
+        {
+            if (!queued.CountsAsSyncWork)
+                continue;
+
+            RoundStageInstrumentation.RecordMs(
+                follower ? RoundStage.WalFollowerReturnGap : RoundStage.WalLeaderReturnGap,
+                (queued.EnqueueTicks - doneAtTicks) * 1000.0 / tickSource.Frequency);
+            state.GapWriteDoneTicks = 0;
+            return;
+        }
+
+        state.GapWriteDoneTicks = doneAtTicks;
+        state.GapWriteFollower = follower;
     }
 
     /// <summary>
@@ -1800,7 +2107,7 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
                         tookSyncWork = true;
                 }
 
-                if (tookSyncWork && state.QuickReturns >= state.QuickReturnsNeeded)
+                if (tookSyncWork && ExpectedBackAfterSyncedWrite(state))
                     partitionsExpectedBack++;
 
                 // Clear Scheduled (the id has been consumed from _readyPartitions).
@@ -2142,6 +2449,10 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
                 // expected back. Here, before any callback, for the reason NoteSyncedWriteDone gives.
                 if (returnExpectations && NoteSyncedWriteDone(pid, releasedState, pidBatch, doneAtTicks, returnWindowTicks))
                     anyReturnExpected = true;
+
+                // Gap measurement (round stages on): before any callback, for the same reason.
+                if (durableStageTicks != 0 && syncWritten && status == RaftOperationStatus.Success)
+                    NoteGapsOnSyncedWrite(releasedState, pidBatch, doneAtTicks);
             }
         }
 
@@ -2232,12 +2543,24 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
     /// every callback still fires after the write that carried its rows, with that write's sync
     /// flag, so nothing downstream learns of a marker that is not in the store.</para>
     ///
-    /// <para><b>What may be held.</b> Leader commit operations whose rows are all per-entry
-    /// <c>Committed</c> markers and that do not require a sync: exactly what the fast path would
-    /// write sync-off. A batch with anything else in it is written at once, as before, and takes
-    /// earlier held markers with it. Nothing is held when no sync is in progress (the write is
-    /// cheap), when the partition has more queued (the batch size cap cut the drain short), or
-    /// while the scheduler stops.</para>
+    /// <para><b>What may be held.</b> Operations that were lazy commit markers when they were enqueued
+    /// (<see cref="WALWriteOperation.LazyMarker"/>): a leader commit, or a follower append (the
+    /// leader's commit notice), whose rows are all per-entry <c>Committed</c> markers and that does
+    /// not require a sync. That is exactly what the fast path would write sync-off. A follower append
+    /// that carries a <c>Committed</c> row the follower never held requires a sync, because the write
+    /// is the row's first durable one, so it is never held. A batch with anything else in it is
+    /// written at once, as before, and takes earlier held markers with it. Nothing is held when no
+    /// sync is in progress (the write is cheap), when the partition has more queued (the batch size
+    /// cap cut the drain short), or while the scheduler stops.</para>
+    ///
+    /// <para><b>The follower's markers.</b> They have the same problem on the follower: the commit
+    /// notice arrives a moment before the next append, and a marker write behind another partition's
+    /// sync held the partition in flight for that sync, so the append waited for it. A three-node
+    /// trace showed marker-only follower writes of 1.4 to 11.5 ms. The leader does not wait for a
+    /// follower's marker: it committed at the propose quorum. What waits is the follower itself. Its
+    /// ack of the notice and its apply of the entries come when the marker is written, so a held
+    /// marker delays them by up to the next append's write, which is about one sync. A follower read
+    /// under write load waits that much longer.</para>
     /// </summary>
     private bool TryDeferMarkerBatch(PartitionState state, List<WALWriteOperation> pidBatch, long deferredSinceTicks)
     {
@@ -2254,9 +2577,10 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
         if (deferredSinceTicks != 0 && nowTicks - deferredSinceTicks >= markerDeferralTicks)
             return false;
 
+        // The class set at enqueue, not the rows' types now: see WALWriteOperation.LazyMarker.
         foreach (WALWriteOperation op in pidBatch)
         {
-            if (op.Type != WALWriteOperationType.LeaderCommit || op.RequiresSync || !AllCommittedMarkers(op.Logs.Logs))
+            if (!op.LazyMarker)
                 return false;
         }
 

@@ -116,6 +116,32 @@ public enum RoundStage
     /// when the caller's continuation runs: the hop to the thread pool.
     /// </summary>
     LeaderResumeHop,
+
+    /// <summary>
+    /// Leader WAL scheduler: from the enqueue of a lazy commit marker of a partition to the enqueue
+    /// of the partition's next sync work (its next proposal). Not a part of the round: it measures
+    /// how soon a partition sends sync work after its commit marker, which is the signal a scheduler
+    /// can use to expect the partition back. One sample for the first marker after each sync work.
+    /// </summary>
+    WalLeaderMarkerGap,
+
+    /// <summary>
+    /// Follower WAL scheduler: from the enqueue of a marker-only append (the leader's commit notice)
+    /// to the enqueue of the partition's next append with sync work. Same purpose as
+    /// <see cref="WalLeaderMarkerGap"/>.
+    /// </summary>
+    WalFollowerMarkerGap,
+
+    /// <summary>
+    /// Leader WAL scheduler: from the end of a synced write that carried sync work of a partition to
+    /// the enqueue of the partition's next sync work. This is the gap that return gathering
+    /// (<c>RaftConfiguration.WalGroupCommitReturnWindow</c>) learns from. <b>Negative</b> when the next
+    /// sync work was enqueued before the write ended: a return gathering cannot see.
+    /// </summary>
+    WalLeaderReturnGap,
+
+    /// <summary>Follower WAL scheduler: the gap of <see cref="WalLeaderReturnGap"/>, for appends. Negative in the same case.</summary>
+    WalFollowerReturnGap,
 }
 
 /// <summary>
@@ -195,6 +221,10 @@ public static class RoundStageInstrumentation
         "transport.dispatch",
         "leader.resume_fetch",
         "leader.resume_hop",
+        "wal.leader.marker_gap",
+        "wal.follower.marker_gap",
+        "wal.leader.return_gap",
+        "wal.follower.return_gap",
     ];
 
     private static readonly KeyValuePair<string, object?>[] StageTags =

@@ -80,6 +80,18 @@ public sealed class WALWriteOperation
     /// </summary>
     internal bool CountsAsSyncWork;
 
+    /// <summary>
+    /// Set by <see cref="Kommander.WAL.IO.FairWalScheduler"/> when the operation is enqueued, with the
+    /// single-fsync fast path on: true when the operation is a commit marker that the fast path writes
+    /// sync-off (a leader commit or a follower append whose rows are all <c>Committed</c> and that does
+    /// not require a sync). Only such an operation may be held back to ride its partition's next
+    /// write. Stored for the reason <see cref="CountsAsSyncWork"/> gives: on an in-process transport a
+    /// follower's queued append shares its logs with the leader, whose commit changes their type in
+    /// place, so the same append can look like a marker by the time it is drained. It is not a
+    /// marker, and it must never be held.
+    /// </summary>
+    internal bool LazyMarker;
+
     /// <summary>The vote recorded by a <see cref="WALWriteOperationType.HardState"/> operation (null = no vote); <see cref="Term"/> is the term.</summary>
     public string? VotedFor { get; }
 

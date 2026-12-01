@@ -57,7 +57,7 @@ public sealed class StageCollector : IDisposable
         }
     }
 
-    /// <summary>Per-stage count, mean, p50 and p99 (milliseconds), for every stage with samples.</summary>
+    /// <summary>Per-stage count, mean and percentiles (milliseconds), for every stage with samples.</summary>
     public Dictionary<string, StageStats> Snapshot()
     {
         Dictionary<string, StageStats> result = [];
@@ -102,14 +102,23 @@ public sealed class StageCollector : IDisposable
             {
                 double[] sorted = [.. samples];
                 Array.Sort(sorted);
-                return new(count, count > 0 ? sum / count : 0, Percentiles.Of(sorted, 0.50), Percentiles.Of(sorted, 0.99));
+                return new(
+                    count,
+                    count > 0 ? sum / count : 0,
+                    Percentiles.Of(sorted, 0.50),
+                    Percentiles.Of(sorted, 0.99),
+                    Percentiles.Of(sorted, 0.10),
+                    Percentiles.Of(sorted, 0.90));
             }
         }
     }
 }
 
-/// <summary>One stage's statistics over the window, in milliseconds.</summary>
-public sealed record StageStats(long Count, double MeanMs, double P50Ms, double P99Ms);
+/// <summary>
+/// One stage's statistics over the window, in milliseconds. The percentiles are over the bounded
+/// sample. P10 matters for the WAL gap stages, which can be negative (see <see cref="RoundStage.WalLeaderReturnGap"/>).
+/// </summary>
+public sealed record StageStats(long Count, double MeanMs, double P50Ms, double P99Ms, double P10Ms = 0, double P90Ms = 0);
 
 /// <summary>Nearest-rank percentile over a sorted array.</summary>
 public static class Percentiles

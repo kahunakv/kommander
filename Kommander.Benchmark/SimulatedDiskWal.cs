@@ -33,6 +33,14 @@ internal sealed class SimulatedDiskWal(ILogger<IRaft> logger, TimeSpan syncDurat
     /// <summary>True while a writer runs the sync of its group. Guarded by <see cref="device"/>.</summary>
     private bool syncing;
 
+    private static long totalSyncs;
+
+    /// <summary>
+    /// Syncs run by every simulated device in the process. The engine write calls of the schedulers
+    /// do not tell this: calls that queue together share one sync.
+    /// </summary>
+    public static long TotalSyncs => Interlocked.Read(ref totalSyncs);
+
     bool IWAL.SerializesSyncedWrites => true;
 
     RaftOperationStatus IWAL.Write(List<(int, List<RaftLog>)> logs) => WriteThroughDevice(logs, sync: true);
@@ -69,6 +77,7 @@ internal sealed class SimulatedDiskWal(ILogger<IRaft> logger, TimeSpan syncDurat
                 // Lead the group: everyone who has arrived by now shares this sync.
                 long covers = arrived;
                 syncing = true;
+                Interlocked.Increment(ref totalSyncs);
 
                 Monitor.Exit(device);
                 try

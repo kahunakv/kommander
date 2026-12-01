@@ -548,9 +548,10 @@ public class RaftConfiguration
     ///
     /// <para><b>What it costs.</b> The window in use is half of the measured duration of a synced
     /// write, and at most this value. A partition is waited for only when its last returns were
-    /// inside the window; one that was waited for and did not come is not expected again until it
-    /// has returned at once several times in a row. A sequential writer on one partition, a writer
-    /// with a pause between its writes, and a one-off write are not delayed. The arrival of the
+    /// inside the window (or by the rule for replicated partitions below); one that was waited for
+    /// and did not come is not expected again until it has returned at once several times in a
+    /// row. A sequential writer on one partition, a writer with a pause between its writes, and a
+    /// one-off write are not delayed. The arrival of the
     /// last expected partition ends the wait at once; only a wrong guess waits for the whole window,
     /// and a timed wait is rounded up to about 1 ms.</para>
     ///
@@ -563,9 +564,13 @@ public class RaftConfiguration
     /// writes: a partition is expected back when its next write follows the end of its synced write
     /// on this node. That is so for a single-voter partition. With several voters the next proposal
     /// follows the quorum, which another node's write can complete earlier or later than this
-    /// node's; the scheduler then finds no pattern and holds nothing. A three-node benchmark showed
-    /// no change in either direction. The same alternation exists on the nodes of a cluster, and
-    /// this option does not remove it there.</para>
+    /// node's, so that pattern is rarely seen. The scheduler then uses a second rule: a partition
+    /// whose next write follows its commit marker at once is written in a closed loop through its
+    /// commits, and it is expected back after its synced write for as long as more than one return
+    /// in three comes inside the window. Measured on three and five nodes with a simulated device
+    /// (one disk for each node), four partitions with one writer each, one partition with sixteen,
+    /// and four with four: a round fell from two syncs or more to between one and one and a half.
+    /// These runs had no network latency; a cluster of real machines can differ.</para>
     ///
     /// <para>It is independent of <see cref="WalGroupCommitLingerMs"/>. With both on, the linger can
     /// wait for partitions that the return window already holds, so leave the linger off unless a
