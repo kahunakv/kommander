@@ -9,7 +9,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PackageId>Kommander</PackageId>
-    <Version>1.16.0</Version>
+    <Version>1.16.1</Version>
     <Description>Distributed consensus with Raft for C#/.NET</Description>
     <Authors>Andres Gutierrez</Authors>
     <Company>Andres Gutierrez</Company>
@@ -44,6 +44,18 @@
        from .NET 11 use this property. -->
   <PropertyGroup>
     <KommanderNet11OrLater>$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net11.0'))</KommanderNet11OrLater>
+  </PropertyGroup>
+
+  <!--
+    Runtime async: from .NET 11 the compiler can emit async methods for the runtime to suspend and
+    resume, and not as compiler-generated state machines. The .NET 11 SDK does not turn it on by
+    default, so this sets it for net11.0 and any later target.
+    The browser targets stay on state machines. They run on the Mono runtime, which has no runtime
+    async: the net11.0-browser smoke check (scripts/run-wasm-smoke.sh) fails with
+    InvalidProgramException in the RaftSystemCoordinator constructor when the feature is on.
+  -->
+  <PropertyGroup Condition="'$(KommanderNet11OrLater)' == 'true' And !$(TargetFramework.EndsWith('-browser'))">
+    <Features>$(Features);runtime-async=on</Features>
   </PropertyGroup>
 
   <PropertyGroup Condition="$(TargetFramework.EndsWith('-browser'))">
