@@ -116,6 +116,15 @@ internal sealed class LogApplicator
     /// transfer issued right after a write — and was then refused, with the partition executor held
     /// for the full timeout. Such a caller reads the log on every attempt instead: the rows become
     /// readable when the write scheduler lands them, which needs no executor turn.</para>
+    ///
+    /// <para><b>Floor before range.</b> An absent id is accepted as compacted only on a checkpoint
+    /// floor read BEFORE the range read that found it absent (see <see cref="FloorCertifiesGap"/>).
+    /// The backends write a batch's rows and the floor it raises in one atomic step, so a floor read
+    /// first covers only ids that a later range read sees, unless compaction removed them. A floor
+    /// read after the range read can cover rows the range read missed: a backfill batch that closes
+    /// a gap under a checkpoint row lands between the two reads, raises the floor over the gap, and
+    /// the drain would advance the cursor over entries it never delivered. So a gap that only a
+    /// later floor read covers is read again under that floor.</para>
     /// </summary>
     public async Task<bool> DrainCommittedAppliesAsync(long upToIndex, bool skipGaps = false, bool trustReadableBound = true)
     {
@@ -144,93 +153,148 @@ internal sealed class LogApplicator
         if (trustReadableBound && !skipGaps && from > wal.GetReadableResolvedHighWater())
             return false;
 
-        while (from <= upToIndex)
+        // The highest checkpoint floor read before the latest range read, or -1 when none was read.
+        // Only this value may classify an id the range read found absent (see the summary).
+        long floorBeforeRead = -1;
+
+        while (true)
         {
-            // No more rows than the range holds: a short range (the follower apply lane's bounded turn,
-            // a tick retry one batch behind) read 512 rows to deliver a few. Rows past the target are
-            // only ever used to stop, so reading fewer changes no decision below.
-            int readCount = (int)Math.Min(BatchSize, upToIndex - from + 1);
-            List<RaftLog> batch = await wal.GetRangeAllTypesAsync(from, readCount).ConfigureAwait(false);
-            if (batch.Count == 0)
-                break;
-
-            foreach (RaftLog log in batch)
+            while (from <= upToIndex)
             {
-                // A row past the target does NOT prove the range below it is covered: with the
-                // expected next id still queued in the WAL write scheduler (invisible to this
-                // backend read), the first visible row can sit above the target — returning
-                // "covered" here skipped the classification below and reported success over an
-                // undelivered range. Stop and let the exit checks classify the remainder (gap →
-                // withhold and retry; covered → true).
-                if (log.Id > upToIndex)
-                {
-                    from = upToIndex + 1;           // terminate the outer loop; exit checks decide
+                // No more rows than the range holds: a short range (the follower apply lane's bounded turn,
+                // a tick retry one batch behind) read 512 rows to deliver a few. Rows past the target are
+                // only ever used to stop, so reading fewer changes no decision below.
+                int readCount = (int)Math.Min(BatchSize, upToIndex - from + 1);
+                List<RaftLog> batch = await wal.GetRangeAllTypesAsync(from, readCount).ConfigureAwait(false);
+                if (batch.Count == 0)
                     break;
-                }
-                if (log.Id <= coreState.LastAppliedIndex)
-                    continue;                       // already applied (defensive; the read starts at 'from')
-                if (log.Id != coreState.LastAppliedIndex + 1 && !skipGaps)
+
+                bool readAgain = false;
+
+                foreach (RaftLog log in batch)
                 {
-                    // The expected next id (coreState.LastAppliedIndex+1) is absent from the range. Classify by
-                    // the snapshot floor rather than by "does an entry exist" — the in-memory commit frontier
-                    // (upToIndex) can transiently lead the durable WAL (a write still queued in the WAL
-                    // scheduler, or an entry that hole-repair truncated after the frontier overshot it), so an
-                    // absent id is ambiguous on its own:
-                    //   * expected ABOVE the floor → a real gap (unapplied write lag OR a truncated hole). Both
-                    //     are re-shipped by the leader's backfill, so WITHHOLD and let a later drain deliver the
-                    //     id and the tail in order. Delivering past it would skip it permanently.
-                    //   * expected AT/BELOW the floor, or the -1/0 pre-restore sentinel (below the first log id):
-                    //     the id was compacted by a snapshot or never existed. Not a gap — ACCEPT this entry as
-                    //     the next contiguous delivery (the cursor advances to it below). The certificate ends
-                    //     AT the floor: accepting an entry above floor+1 would advance the cursor across the
-                    //     uncertified absent range (floor, entry) and permanently skip committed entries that
-                    //     backfill delivers later — so that shape withholds too.
-                    // With skipGaps (a sole voter proceeding past an unrecoverable gap), every present
-                    // entry is delivered regardless of holes.
-                    long floor = await wal.GetLastCheckpointAsync().ConfigureAwait(false);
-                    if (coreState.LastAppliedIndex + 1 > 0
-                        && (coreState.LastAppliedIndex + 1 > floor || log.Id > floor + 1))
-                        return false;
+                    // A row past the target does NOT prove the range below it is covered: with the
+                    // expected next id still queued in the WAL write scheduler (invisible to this
+                    // backend read), the first visible row can sit above the target — returning
+                    // "covered" here skipped the classification below and reported success over an
+                    // undelivered range. Stop and let the exit checks classify the remainder (gap →
+                    // withhold and retry; covered → true).
+                    if (log.Id > upToIndex)
+                    {
+                        from = upToIndex + 1;           // terminate the outer loop; exit checks decide
+                        break;
+                    }
+                    if (log.Id <= coreState.LastAppliedIndex)
+                        continue;                       // already applied (defensive; the read starts at 'from')
+                    if (log.Id != coreState.LastAppliedIndex + 1 && !skipGaps)
+                    {
+                        // The expected next id (coreState.LastAppliedIndex+1) is absent from the range. Classify by
+                        // the snapshot floor rather than by "does an entry exist" — the in-memory commit frontier
+                        // (upToIndex) can transiently lead the durable WAL (a write still queued in the WAL
+                        // scheduler, or an entry that hole-repair truncated after the frontier overshot it), so an
+                        // absent id is ambiguous on its own:
+                        //   * expected ABOVE the floor → a real gap (unapplied write lag OR a truncated hole). Both
+                        //     are re-shipped by the leader's backfill, so WITHHOLD and let a later drain deliver the
+                        //     id and the tail in order. Delivering past it would skip it permanently.
+                        //   * expected AT/BELOW the floor, or the -1/0 pre-restore sentinel (below the first log id):
+                        //     the id was compacted by a snapshot or never existed. Not a gap — ACCEPT this entry as
+                        //     the next contiguous delivery (the cursor advances to it below). The certificate ends
+                        //     AT the floor: accepting an entry above floor+1 would advance the cursor across the
+                        //     uncertified absent range (floor, entry) and permanently skip committed entries that
+                        //     backfill delivers later — so that shape withholds too.
+                        // With skipGaps (a sole voter proceeding past an unrecoverable gap), every present
+                        // entry is delivered regardless of holes.
+                        long expected = coreState.LastAppliedIndex + 1;
+                        if (!FloorCertifiesGap(expected, log.Id, floorBeforeRead))
+                        {
+                            long floor = await wal.GetLastCheckpointAsync().ConfigureAwait(false);
+                            if (!FloorCertifiesGap(expected, log.Id, floor))
+                                return false;
+
+                            // This floor was read after the range read, so the batch that raised it can hold
+                            // the rows the range read missed. Read the range again under it. The floor read now
+                            // precedes every later range read in this call. Each read again needs a higher
+                            // floor than the last one, so the reads end.
+                            floorBeforeRead = floor;
+                            readAgain = true;
+                            break;
+                        }
+                    }
+
+                    // An unresolved entry inside the resolved range: its commit (or rollback) marker has
+                    // not landed in the backend yet. Withhold — delivering past it would skip it, and
+                    // advancing the cursor over it would mark it applied without delivery. With skipGaps
+                    // the marker is unrecoverable (no peer will re-commit it for a sole voter mid-tenure);
+                    // the entry stays undelivered but the cursor moves on.
+                    if (log.Type is RaftLogType.Proposed or RaftLogType.ProposedCheckpoint)
+                    {
+                        if (!skipGaps)
+                            return false;
+
+                        if (log.Id > coreState.LastAppliedIndex)
+                            coreState.LastAppliedIndex = log.Id;
+                        continue;
+                    }
+
+                    await ApplyLogToConsumerAsync(log).ConfigureAwait(false);
                 }
 
-                // An unresolved entry inside the resolved range: its commit (or rollback) marker has
-                // not landed in the backend yet. Withhold — delivering past it would skip it, and
-                // advancing the cursor over it would mark it applied without delivery. With skipGaps
-                // the marker is unrecoverable (no peer will re-commit it for a sole voter mid-tenure);
-                // the entry stays undelivered but the cursor moves on.
-                if (log.Type is RaftLogType.Proposed or RaftLogType.ProposedCheckpoint)
+                long next = coreState.LastAppliedIndex + 1;
+                if (readAgain)
                 {
-                    if (!skipGaps)
-                        return false;
-
-                    if (log.Id > coreState.LastAppliedIndex)
-                        coreState.LastAppliedIndex = log.Id;
+                    from = next;
                     continue;
                 }
 
-                await ApplyLogToConsumerAsync(log).ConfigureAwait(false);
+                if (next <= from)   // guard: coreState.LastAppliedIndex did not advance past 'from' — would loop forever
+                    break;
+                from = next;
             }
 
-            long next = coreState.LastAppliedIndex + 1;
-            if (next <= from)   // guard: coreState.LastAppliedIndex did not advance past 'from' — would loop forever
-                break;
-            from = next;
-        }
+            // The loop can exit with the range uncovered (an empty batch: the tail of the range is
+            // absent). A missing tail above the floor is a gap exactly like an interior hole — and a
+            // "covered" verdict may only rest on the floor's certificate up to the floor itself, so a
+            // target past the floor with an absent tail is a gap too.
+            if (coreState.LastAppliedIndex >= upToIndex || skipGaps)
+                return true;
 
-        // The loop can exit with the range uncovered (an empty batch: the tail of the range is
-        // absent). A missing tail above the floor is a gap exactly like an interior hole — and a
-        // "covered" verdict may only rest on the floor's certificate up to the floor itself, so a
-        // target past the floor with an absent tail is a gap too.
-        if (coreState.LastAppliedIndex < upToIndex && !skipGaps)
-        {
-            long expected = coreState.LastAppliedIndex + 1;
-            long floor = await wal.GetLastCheckpointAsync().ConfigureAwait(false);
-            if (expected > 0 && (expected > floor || upToIndex > floor))
+            long tailExpected = coreState.LastAppliedIndex + 1;
+            if (FloorCertifiesTail(tailExpected, upToIndex, floorBeforeRead))
+                return true;
+
+            long tailFloor = await wal.GetLastCheckpointAsync().ConfigureAwait(false);
+            if (!FloorCertifiesTail(tailExpected, upToIndex, tailFloor))
                 return false;
-        }
 
-        return true;
+            // Same hazard as an interior gap: the tail rows and the floor that covers them can land
+            // between the last range read and this floor read. Read the tail again under this floor.
+            floorBeforeRead = tailFloor;
+            from = tailExpected;
+        }
     }
+
+    /// <summary>
+    /// Whether the checkpoint floor <paramref name="floor"/> certifies that the absent ids from
+    /// <paramref name="expected"/> up to the present id <paramref name="present"/> (exclusive) were
+    /// compacted, so the drain may accept <paramref name="present"/> as the next entry. An
+    /// <paramref name="expected"/> at or below 0 is the pre-restore sentinel below the first log id,
+    /// which no floor needs to certify. The certificate ends at the floor: a present id above
+    /// <c>floor + 1</c> sits past an uncertified absent range.
+    ///
+    /// <para>Sound only for a floor read before the range read that found the ids absent (see the
+    /// summary of <see cref="DrainCommittedAppliesAsync"/>).</para>
+    /// </summary>
+    private static bool FloorCertifiesGap(long expected, long present, long floor) =>
+        expected <= 0 || (expected <= floor && present <= floor + 1);
+
+    /// <summary>
+    /// Whether the checkpoint floor <paramref name="floor"/> certifies that every absent id from
+    /// <paramref name="expected"/> through <paramref name="upToIndex"/> was compacted, so a drain whose
+    /// range tail is absent still covers its target. Same sentinel and same read-order condition as
+    /// <see cref="FloorCertifiesGap"/>.
+    /// </summary>
+    private static bool FloorCertifiesTail(long expected, long upToIndex, long floor) =>
+        expected <= 0 || (expected <= floor && upToIndex <= floor);
 
     /// <summary>
     /// Releases the read-index and local-application waiters the applied cursor now covers. For a
@@ -321,7 +385,8 @@ internal sealed class LogApplicator
     /// leaving the consumer projection permanently incomplete on this node. The caller must not
     /// treat a <c>Hole</c> drain as proof of projection completeness (the barrier completion
     /// reverts the promotion). Ids at/below the floor were compacted and are accepted, exactly as
-    /// in <see cref="DrainCommittedAppliesAsync"/>.</para>
+    /// in <see cref="DrainCommittedAppliesAsync"/>, and only on a floor read before the range read
+    /// that found them absent (the "floor before range" rule there).</para>
     ///
     /// <para><b>In-flight contract:</b> returns <see cref="InheritedDrainStatus.BlockedByInFlight"/>
     /// (without advancing the cursor) when it reaches a current-term <c>Proposed</c> entry. That is
@@ -354,156 +419,183 @@ internal sealed class LogApplicator
         // partition wedges with no error anywhere (the Jepsen one-stuck-entry shape).
         List<RaftLog>? recommit = null;
 
-        while (from <= upToIndex)
+        // The highest checkpoint floor read before the latest range read, or -1 when none was read.
+        // Only this value may classify an id the range read found absent (see DrainCommittedAppliesAsync).
+        long floorBeforeRead = -1;
+
+        while (true)
         {
-            List<RaftLog> batch = await wal.GetRangeAllTypesAsync(from, BatchSize).ConfigureAwait(false);
-            if (batch.Count == 0)
-                break;
-
-            foreach (RaftLog log in batch)
+            while (from <= upToIndex)
             {
-                // A row past the range does NOT prove the range was covered: with the expected
-                // next id still queued in the WAL write scheduler (invisible to this backend
-                // read), the first visible row can sit above upToIndex — returning Covered here
-                // let the barrier completion apply its batch and jump the cursor over an entry
-                // that was never delivered and never re-committed. Nothing ever revisits it: the
-                // consumer projection silently misses a committed entry for the whole tenure, and
-                // the (gap-aware) commit frontier pins below it while applied marches on — the
-                // CommitMonotonicity violations of CI run 33195170707. Fall through to the exit
-                // checks, which classify the unvisited remainder (hole → the caller's retry loop
-                // re-reads after the queued write lands; covered → Covered).
-                if (log.Id > upToIndex)
-                {
-                    from = upToIndex + 1;           // terminate the outer loop; exit checks decide
+                List<RaftLog> batch = await wal.GetRangeAllTypesAsync(from, BatchSize).ConfigureAwait(false);
+                if (batch.Count == 0)
                     break;
-                }
 
-                if (log.Id > expected && !skipGaps)
+                bool readAgain = false;
+
+                foreach (RaftLog log in batch)
                 {
-                    // Same certificate bound as the committed drain: the floor certifies only ids at
-                    // or below itself, so an entry above floor+1 sits past an uncertified absent
-                    // range and is a hole even when 'expected' is under the floor.
-                    long floor = await wal.GetLastCheckpointAsync().ConfigureAwait(false);
-                    if (expected > 0 && (expected > floor || log.Id > floor + 1))
+                    // A row past the range does NOT prove the range was covered: with the expected
+                    // next id still queued in the WAL write scheduler (invisible to this backend
+                    // read), the first visible row can sit above upToIndex — returning Covered here
+                    // let the barrier completion apply its batch and jump the cursor over an entry
+                    // that was never delivered and never re-committed. Nothing ever revisits it: the
+                    // consumer projection silently misses a committed entry for the whole tenure, and
+                    // the (gap-aware) commit frontier pins below it while applied marches on — the
+                    // CommitMonotonicity violations of CI run 33195170707. Fall through to the exit
+                    // checks, which classify the unvisited remainder (hole → the caller's retry loop
+                    // re-reads after the queued write lands; covered → Covered).
+                    if (log.Id > upToIndex)
                     {
-                        // Throttled: the promotion paths retry this drain every 2ms for up to the
-                        // barrier timeout, and an unthrottled line per attempt wrote ~4.4k
-                        // identical lines per episode in the Jepsen stores.
-                        if (ShouldLogDrainHole())
-                            logger.LogError("[{LocalEndpoint}/{PartitionId}/{State}] Inherited-entry drain found a WAL hole: expected {Expected}, next present {Present} (floor {Floor}) (suppressedSinceLastLine={Suppressed}).",
-                                host.LocalEndpoint, host.PartitionId, coreState.NodeState, expected, log.Id, floor, TakeSuppressedDrainHoleLogs());
+                        from = upToIndex + 1;           // terminate the outer loop; exit checks decide
+                        break;
+                    }
+
+                    if (log.Id > expected && !skipGaps && !FloorCertifiesGap(expected, log.Id, floorBeforeRead))
+                    {
+                        // Same certificate bound as the committed drain: the floor certifies only ids at
+                        // or below itself, so an entry above floor+1 sits past an uncertified absent
+                        // range and is a hole even when 'expected' is under the floor.
+                        long floor = await wal.GetLastCheckpointAsync().ConfigureAwait(false);
+                        if (!FloorCertifiesGap(expected, log.Id, floor))
+                        {
+                            // Throttled: the promotion paths retry this drain every 2ms for up to the
+                            // barrier timeout, and an unthrottled line per attempt wrote ~4.4k
+                            // identical lines per episode in the Jepsen stores.
+                            if (ShouldLogDrainHole())
+                                logger.LogError("[{LocalEndpoint}/{PartitionId}/{State}] Inherited-entry drain found a WAL hole: expected {Expected}, next present {Present} (floor {Floor}) (suppressedSinceLastLine={Suppressed}).",
+                                    host.LocalEndpoint, host.PartitionId, coreState.NodeState, expected, log.Id, floor, TakeSuppressedDrainHoleLogs());
+                            EnqueueInheritedRecommitMarkers(recommit);
+                            return InheritedDrainStatus.Hole;
+                        }
+
+                        // The floor covers the absent ids, but it was read after the range read, so the
+                        // batch that raised it can hold the rows the range read missed. Read the range
+                        // again under it (see DrainCommittedAppliesAsync).
+                        floorBeforeRead = floor;
+                        readAgain = true;
+                        break;
+                    }
+
+                    // A current-term unresolved entry is a pipelined proposal still in flight, not an
+                    // inherited orphan: stop without advancing the cursor over it (see the in-flight
+                    // contract in the summary). The caller defers its batch until this entry resolves.
+                    if (log.Type is RaftLogType.Proposed or RaftLogType.ProposedCheckpoint && log.Term >= coreState.CurrentTerm)
+                    {
                         EnqueueInheritedRecommitMarkers(recommit);
-                        return InheritedDrainStatus.Hole;
+                        return InheritedDrainStatus.BlockedByInFlight;
                     }
-                    // Compacted below the floor: accept this entry as the next contiguous delivery.
-                }
 
-                // A current-term unresolved entry is a pipelined proposal still in flight, not an
-                // inherited orphan: stop without advancing the cursor over it (see the in-flight
-                // contract in the summary). The caller defers its batch until this entry resolves.
-                if (log.Type is RaftLogType.Proposed or RaftLogType.ProposedCheckpoint && log.Term >= coreState.CurrentTerm)
-                {
-                    EnqueueInheritedRecommitMarkers(recommit);
-                    return InheritedDrainStatus.BlockedByInFlight;
-                }
+                    expected = log.Id + 1;
 
-                expected = log.Id + 1;
-
-                // Advancing over a prior-term Proposed entry commits it (Raft §5.4.2: the
-                // current-term commit above it proves the prefix); record it for the durable
-                // re-commit. Includes prior-term barrier no-ops — never delivered, but the durable
-                // frontier must still pass them. The in-memory frontier advances HERE, at the
-                // proof point: waiting for the batched re-commit enqueue at drain exit leaves the
-                // applied cursor ahead of the advertised commit frontier for the whole delivery
-                // window (a confirmed commit-below-applied inversion to the chaos oracle under
-                // load), and permanently if that enqueue hits backpressure.
-                if (log.Type is RaftLogType.Proposed or RaftLogType.ProposedCheckpoint)
-                {
-                    (recommit ??= []).Add(log);
-                    wal.MarkInheritedCommitted(log.Id);
-                }
-                else
-                {
-                    // Already durably resolved on disk (Committed / RolledBack / checkpoint) — but
-                    // possibly NOT yet absorbed by the in-memory frontier: a follower stint can
-                    // miss a resolution's bookkeeping (its re-ship heals a follower, but a leader
-                    // is never backfilled). This drain advances the applied cursor over the row,
-                    // so the frontier must absorb the same resolution or it pins below the cursor
-                    // for the whole tenure while every new commit buffers above the phantom gap
-                    // (the mid-tenure CommitMonotonicity shape of CI run 33195170707). Gap-buffered
-                    // and idempotent: ids at/below the frontier are ignored.
-                    wal.MarkInheritedCommitted(log.Id);
-                }
-
-                // Apply committed entries and inherited Proposed entries (prior term only).
-                // Skip current-term Proposed entries — they are in-flight proposals.
-                // Promotion-barrier no-ops (including a prior term's, from a promotion that died
-                // before committing its barrier) are consensus-internal and never delivered.
-                bool deliver = (log.Type == RaftLogType.Committed ||
-                               (log.Type == RaftLogType.Proposed && log.Term < coreState.CurrentTerm))
-                               && log.LogType != RaftSystemConfig.LeadershipBarrierLogType;
-
-                // Exactly-once: only deliver entries past the applied frontier (the cursor advances below).
-                if (deliver && log.Id > coreState.LastAppliedIndex)
-                {
-                    // Consumers must only ever observe Committed entries. An inherited prior-term
-                    // entry is committed by this drain (§5.4.2), but its WAL record still reads
-                    // Proposed until the durable re-commit lands; delivering the WAL instance as-is
-                    // leaks that internal state — nodes that receive the same entry through the
-                    // commit broadcast observe Committed, so per-node applied metadata diverges
-                    // (the Scenario09 applied-prefix divergence). Deliver a normalized copy; the
-                    // WAL instance is stamped only by the durable re-commit enqueue, not here.
-                    RaftLog delivery = log.Type == RaftLogType.Proposed
-                        ? new RaftLog { Id = log.Id, Type = RaftLogType.Committed, Term = log.Term, Time = log.Time, LogType = log.LogType, LogData = log.LogData }
-                        : log;
-
-                    try
+                    // Advancing over a prior-term Proposed entry commits it (Raft §5.4.2: the
+                    // current-term commit above it proves the prefix); record it for the durable
+                    // re-commit. Includes prior-term barrier no-ops — never delivered, but the durable
+                    // frontier must still pass them. The in-memory frontier advances HERE, at the
+                    // proof point: waiting for the batched re-commit enqueue at drain exit leaves the
+                    // applied cursor ahead of the advertised commit frontier for the whole delivery
+                    // window (a confirmed commit-below-applied inversion to the chaos oracle under
+                    // load), and permanently if that enqueue hits backpressure.
+                    if (log.Type is RaftLogType.Proposed or RaftLogType.ProposedCheckpoint)
                     {
-                        bool ok;
-                        if (host.PartitionId == RaftSystemConfig.SystemPartition && log.LogType == RaftSystemConfig.RaftLogType)
-                            ok = await host.InvokeSystemReplicationReceived(host.PartitionId, delivery).ConfigureAwait(false);
-                        else
-                            ok = await host.InvokeReplicationReceived(host.PartitionId, delivery).ConfigureAwait(false);
+                        (recommit ??= []).Add(log);
+                        wal.MarkInheritedCommitted(log.Id);
+                    }
+                    else
+                    {
+                        // Already durably resolved on disk (Committed / RolledBack / checkpoint) — but
+                        // possibly NOT yet absorbed by the in-memory frontier: a follower stint can
+                        // miss a resolution's bookkeeping (its re-ship heals a follower, but a leader
+                        // is never backfilled). This drain advances the applied cursor over the row,
+                        // so the frontier must absorb the same resolution or it pins below the cursor
+                        // for the whole tenure while every new commit buffers above the phantom gap
+                        // (the mid-tenure CommitMonotonicity shape of CI run 33195170707). Gap-buffered
+                        // and idempotent: ids at/below the frontier are ignored.
+                        wal.MarkInheritedCommitted(log.Id);
+                    }
 
-                        if (!ok)
+                    // Apply committed entries and inherited Proposed entries (prior term only).
+                    // Skip current-term Proposed entries — they are in-flight proposals.
+                    // Promotion-barrier no-ops (including a prior term's, from a promotion that died
+                    // before committing its barrier) are consensus-internal and never delivered.
+                    bool deliver = (log.Type == RaftLogType.Committed ||
+                                   (log.Type == RaftLogType.Proposed && log.Term < coreState.CurrentTerm))
+                                   && log.LogType != RaftSystemConfig.LeadershipBarrierLogType;
+
+                    // Exactly-once: only deliver entries past the applied frontier (the cursor advances below).
+                    if (deliver && log.Id > coreState.LastAppliedIndex)
+                    {
+                        // Consumers must only ever observe Committed entries. An inherited prior-term
+                        // entry is committed by this drain (§5.4.2), but its WAL record still reads
+                        // Proposed until the durable re-commit lands; delivering the WAL instance as-is
+                        // leaks that internal state — nodes that receive the same entry through the
+                        // commit broadcast observe Committed, so per-node applied metadata diverges
+                        // (the Scenario09 applied-prefix divergence). Deliver a normalized copy; the
+                        // WAL instance is stamped only by the durable re-commit enqueue, not here.
+                        RaftLog delivery = log.Type == RaftLogType.Proposed
+                            ? new RaftLog { Id = log.Id, Type = RaftLogType.Committed, Term = log.Term, Time = log.Time, LogType = log.LogType, LogData = log.LogData }
+                            : log;
+
+                        try
+                        {
+                            bool ok;
+                            if (host.PartitionId == RaftSystemConfig.SystemPartition && log.LogType == RaftSystemConfig.RaftLogType)
+                                ok = await host.InvokeSystemReplicationReceived(host.PartitionId, delivery).ConfigureAwait(false);
+                            else
+                                ok = await host.InvokeReplicationReceived(host.PartitionId, delivery).ConfigureAwait(false);
+
+                            if (!ok)
+                                host.InvokeReplicationError(host.PartitionId, delivery);
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.LogError("[{LocalEndpoint}/{PartitionId}/{State}] Consumer threw during inherited-entry apply of log {LogId}: {Message}\n{Stacktrace}",
+                                host.LocalEndpoint, host.PartitionId, coreState.NodeState, log.Id, ex.Message, ex.StackTrace);
                             host.InvokeReplicationError(host.PartitionId, delivery);
+                        }
                     }
-                    catch (Exception ex)
-                    {
-                        logger.LogError("[{LocalEndpoint}/{PartitionId}/{State}] Consumer threw during inherited-entry apply of log {LogId}: {Message}\n{Stacktrace}",
-                            host.LocalEndpoint, host.PartitionId, coreState.NodeState, log.Id, ex.Message, ex.StackTrace);
-                        host.InvokeReplicationError(host.PartitionId, delivery);
-                    }
+
+                    if (log.Id > coreState.LastAppliedIndex)
+                        coreState.LastAppliedIndex = log.Id;
                 }
 
-                if (log.Id > coreState.LastAppliedIndex)
-                    coreState.LastAppliedIndex = log.Id;
+                long next = coreState.LastAppliedIndex + 1;
+                if (readAgain)
+                {
+                    from = expected;
+                    continue;
+                }
+
+                if (next <= from)   // guard: no progress (e.g. all entries were checkpoints or wrong term)
+                    break;
+                from = next;
             }
 
-            long next = coreState.LastAppliedIndex + 1;
-            if (next <= from)   // guard: no progress (e.g. all entries were checkpoints or wrong term)
+            // The loop can also exit without reaching upToIndex (an empty batch: the whole tail of the
+            // range is absent). A missing tail above the floor is a hole exactly like an interior gap,
+            // and so is a target past the floor's certificate with the tail absent.
+            if (expected > upToIndex || skipGaps || FloorCertifiesTail(expected, upToIndex, floorBeforeRead))
                 break;
-            from = next;
-        }
 
-        EnqueueInheritedRecommitMarkers(recommit);
-
-        // The loop can also exit without reaching upToIndex (an empty batch: the whole tail of the
-        // range is absent). A missing tail above the floor is a hole exactly like an interior gap,
-        // and so is a target past the floor's certificate with the tail absent.
-        if (expected <= upToIndex && !skipGaps)
-        {
-            long floor = await wal.GetLastCheckpointAsync().ConfigureAwait(false);
-            if (expected > 0 && (expected > floor || upToIndex > floor))
+            long tailFloor = await wal.GetLastCheckpointAsync().ConfigureAwait(false);
+            if (!FloorCertifiesTail(expected, upToIndex, tailFloor))
             {
+                EnqueueInheritedRecommitMarkers(recommit);
+
                 // Same 1s throttle as the interior-gap line above (the 2ms retry loops).
                 if (ShouldLogDrainHole())
                     logger.LogError("[{LocalEndpoint}/{PartitionId}/{State}] Inherited-entry drain missing the range tail: expected through {UpToIndex}, present through {Expected} (floor {Floor}) (suppressedSinceLastLine={Suppressed}).",
-                        host.LocalEndpoint, host.PartitionId, coreState.NodeState, upToIndex, expected - 1, floor, TakeSuppressedDrainHoleLogs());
+                        host.LocalEndpoint, host.PartitionId, coreState.NodeState, upToIndex, expected - 1, tailFloor, TakeSuppressedDrainHoleLogs());
                 return InheritedDrainStatus.Hole;
             }
+
+            // The tail rows and the floor that covers them can land between the last range read and
+            // this floor read. Read the tail again under this floor.
+            floorBeforeRead = tailFloor;
+            from = expected;
         }
 
+        EnqueueInheritedRecommitMarkers(recommit);
         readIndex.CompleteApplyWaiters();
         return InheritedDrainStatus.Covered;
     }
