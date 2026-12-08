@@ -1406,6 +1406,13 @@ public sealed class RaftPartitionStateMachine
     /// Exactly-once is preserved by the applied cursor: a snapshot installed while applies were
     /// held seeded the cursor at its boundary, so the drain starts above it and never re-delivers
     /// the imported prefix. Idempotent — resuming an unheld partition just runs the drain.
+    ///
+    /// <para>Two sources, in this order. The drain reads from the log what the log shows as
+    /// committed, which is all a follower has. The flush then delivers the batches that a leader
+    /// committed during the hold and kept in memory
+    /// (<see cref="LogApplicator.ApplyOrDeferLeaderBatchAsync"/>): a leader that commits at quorum
+    /// can be resumed before the commit marker of its last entry is readable, and one resume must
+    /// still deliver that entry. The applied cursor skips in the flush what the drain delivered.</para>
     /// </summary>
     public async Task ResumeConsumerAppliesForTesting(ulong? replyCorrelationId)
     {
@@ -3026,6 +3033,12 @@ public sealed class RaftPartitionStateMachine
     /// Releases the apply hold and drains what accumulated, in log id order, on the executor turn.
     /// Exactly-once is preserved by the applied cursor: an installed snapshot seeded it at the
     /// boundary, so the drain starts above it and never re-delivers the imported prefix.
+    ///
+    /// <para>The flush after the drain is not optional on a leader. The tick calls this on a replica
+    /// that won an election with a re-seed request pending, and that leader can commit a write at
+    /// quorum after it publishes its leadership and before the tick releases the hold. The drain
+    /// does not see such an entry until its commit marker is readable; the leader kept the batch
+    /// (<see cref="LogApplicator.ApplyOrDeferLeaderBatchAsync"/>) and the flush delivers it.</para>
     /// </summary>
     private async Task ResumeCommittedAppliesAsync()
     {

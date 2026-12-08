@@ -154,29 +154,6 @@ public class TestLeaseConfirmationAfterAcknowledgement
         throw new InvalidOperationException("No leader elected");
     }
 
-    /// <summary>
-    /// Resumes the consumer applies until <paramref name="confirmation"/> completes.
-    ///
-    /// <para>One resume is not always enough. The hook delivers only what the log holds as committed
-    /// when it runs. With <see cref="RaftConfiguration.WalSingleFsyncCommit"/> on, the leader commits
-    /// at quorum and writes the commit marker afterwards, so a resume that runs before the marker's
-    /// completion delivers nothing, and on an idle leader no later event delivers the entry. The
-    /// hook is idempotent, so the test calls it again. That race belongs to the hook and not to
-    /// what this class covers.</para>
-    /// </summary>
-    private static async Task ResumeAppliesUntilConfirmedAsync(IRaft node, Task<bool> confirmation)
-    {
-        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
-
-        for (int attempt = 0; attempt < 400 && !confirmation.IsCompleted; attempt++)
-        {
-            Assert.Equal(RaftOperationStatus.Success,
-                await node.ResumeConsumerAppliesForTesting(UserPartition, cancellationToken));
-
-            await Task.WhenAny(confirmation, Task.Delay(25, cancellationToken));
-        }
-    }
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -232,7 +209,10 @@ public class TestLeaseConfirmationAfterAcknowledgement
             gate.Open();
             ticks.Unfreeze();
 
-            await ResumeAppliesUntilConfirmedAsync(node, confirmation);
+            // One resume is enough on both commit paths: the leader kept the batch that it
+            // committed during the hold, so the delivery does not depend on the commit marker.
+            Assert.Equal(RaftOperationStatus.Success,
+                await node.ResumeConsumerAppliesForTesting(UserPartition, cancellationToken));
 
             Assert.True(await confirmation.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken));
         }

@@ -611,7 +611,9 @@ internal sealed class WalCompletionRouter
     /// still in flight below it; the batch is then deferred (<see cref="DeferLeaderApplies"/>)
     /// rather than applied, because applying it would advance the cursor over the in-flight entry
     /// and permanently suppress its later delivery. The blocker's own completion flushes deferred
-    /// batches in order via <see cref="FlushDeferredLeaderAppliesAsync"/>.
+    /// batches in order via <see cref="FlushDeferredLeaderAppliesAsync"/>. A batch that commits
+    /// while consumer applies are held is deferred the same way, and the resume flushes it
+    /// (<see cref="LogApplicator.ApplyOrDeferLeaderBatchAsync"/>).
     /// </para>
     /// <para>
     /// Leader-state fenced like <see cref="CompleteLeaderPropose"/>: a completion that lands after
@@ -821,7 +823,11 @@ internal sealed class WalCompletionRouter
         // in CompleteFollowerAppend so the leader's consumer projection stays in sync — including
         // its in-order discipline:
         //   * Covered — the cursor is contiguous up to this batch: apply it, then flush any
-        //     out-of-order batches that deferred behind an entry this batch just resolved.
+        //     out-of-order batches that deferred behind an entry this batch just resolved. While
+        //     consumer applies are held the batch is deferred instead, so that the resume delivers
+        //     it: with a commit at quorum the resume can run before this batch's commit marker is
+        //     readable, and nothing else delivers the entry on an idle leader
+        //     (LogApplicator.ApplyOrDeferLeaderBatchAsync).
         //   * BlockedByInFlight — an earlier pipelined proposal is still awaiting quorum below
         //     this batch. Applying now would advance the cursor over that entry and its own
         //     completion would then be suppressed by the exactly-once guard, silently skipping a
@@ -833,10 +839,7 @@ internal sealed class WalCompletionRouter
         switch (drainStatus)
         {
             case InheritedDrainStatus.Covered:
-                foreach (RaftLog log in proposal.Logs)
-                    await applier.ApplyLogToConsumerAsync(log).ConfigureAwait(false);
-
-                await applier.FlushDeferredLeaderAppliesAsync().ConfigureAwait(false);
+                await applier.ApplyOrDeferLeaderBatchAsync(minLogIndex, proposal.Logs).ConfigureAwait(false);
                 break;
 
             case InheritedDrainStatus.BlockedByInFlight:
@@ -980,10 +983,10 @@ internal sealed class WalCompletionRouter
             switch (rollbackDrainStatus)
             {
                 case InheritedDrainStatus.Covered:
-                    foreach (RaftLog log in proposal.Logs)
-                        await applier.ApplyLogToConsumerAsync(log).ConfigureAwait(false);
-
-                    await applier.FlushDeferredLeaderAppliesAsync().ConfigureAwait(false);
+                    // Deferred while consumer applies are held, like a commit: the cursor advance
+                    // over the rolled-back ids then waits for the resume in the same buffer and
+                    // the same order as the commits around it.
+                    await applier.ApplyOrDeferLeaderBatchAsync(completion.MinLogIndex, proposal.Logs).ConfigureAwait(false);
                     break;
 
                 case InheritedDrainStatus.BlockedByInFlight:

@@ -48,6 +48,13 @@ internal sealed class LogApplicator
     ///
     /// <para>Replication, acks, the commit frontier and elections are untouched: the entries are
     /// committed and durable in this node's WAL, and only the consumer has not seen them.</para>
+    ///
+    /// <para><b>Who delivers on resume.</b> A follower reads the held entries back from the log.
+    /// A leader keeps each batch it commits during the hold in <see cref="deferredLeaderApplies"/>
+    /// (see <see cref="ApplyOrDeferLeaderBatchAsync"/>) and the resume flushes them, because a
+    /// leader that commits at quorum has the entry committed before its commit marker is readable.
+    /// A long hold on a leader therefore keeps the committed payloads in memory until the resume or
+    /// a term change.</para>
     /// </summary>
     private volatile bool consumerAppliesHeld;
 
@@ -313,8 +320,11 @@ internal sealed class LogApplicator
     /// </summary>
     public async Task ApplyLogToConsumerAsync(RaftLog log)
     {
-        // Applies held (test hook): deliver nothing and leave the cursor where it is, so the entry
-        // stays pending and this node advertises no progress it did not make.
+        // Applies held: deliver nothing and leave the cursor where it is, so this node advertises no
+        // progress it did not make. The entry stays pending only if something keeps it for the
+        // resume: a follower reads it back from the log (its tick retries the drain), and a leader
+        // parks the batch before it gets here (ApplyOrDeferLeaderBatchAsync), because its resume
+        // can run before the entry's commit marker is readable.
         if (consumerAppliesHeld)
             return;
 
@@ -680,8 +690,44 @@ internal sealed class LogApplicator
 
 
     /// <summary>
-    /// Parks a leader batch (committed or rolled-back entries) whose completion arrived while an
-    /// earlier current-term proposal was still unresolved below it. Flushed in id order by
+    /// The leader's delivery of a batch (committed or rolled-back entries) that has no unapplied
+    /// entry below it: applies the batch, then flushes the parked batches that it unblocked.
+    ///
+    /// <para><b>While consumer applies are held the batch is parked, not dropped.</b> The hold
+    /// delivers nothing and does not move the cursor, so the resume must find the batch somewhere,
+    /// and on a leader that commits at quorum (<see cref="RaftConfiguration.WalSingleFsyncCommit"/>)
+    /// the log is not that place. The entry is committed before its commit marker is written. A
+    /// resume that runs before the marker's completion is routed reads nothing: the readable bound
+    /// of <see cref="DrainCommittedAppliesAsync"/> is still below the entry, and the row still reads
+    /// <c>Proposed</c>. Nothing delivers the entry later either: the marker's completion starts no
+    /// drain, and the tick's drain retry excludes leaders. An idle leader then kept its applied
+    /// position below its commit frontier until the next write, and each leadership confirmation
+    /// waited that long. Parked here, the batch is delivered by the resume from memory
+    /// (<see cref="FlushDeferredLeaderAppliesAsync"/>), in id order, and no second delivery path
+    /// runs on the leader.</para>
+    ///
+    /// <para>Only a batch directly above the cursor takes the parked branch here. A later batch of
+    /// the same hold finds an unapplied entry below it, and its caller parks it on
+    /// <see cref="InheritedDrainStatus.BlockedByInFlight"/>.</para>
+    /// </summary>
+    public async ValueTask ApplyOrDeferLeaderBatchAsync(long minLogIndex, List<RaftLog> logs)
+    {
+        if (consumerAppliesHeld)
+        {
+            DeferLeaderApplies(minLogIndex, logs);
+            return;
+        }
+
+        foreach (RaftLog log in logs)
+            await ApplyLogToConsumerAsync(log).ConfigureAwait(false);
+
+        await FlushDeferredLeaderAppliesAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Parks a leader batch (committed or rolled-back entries) that cannot be delivered yet: its
+    /// completion arrived while an earlier current-term proposal was still unresolved below it, or
+    /// while consumer applies were held. Flushed in id order by
     /// <see cref="FlushDeferredLeaderAppliesAsync"/> once the applied cursor reaches the batch.
     /// Copies the list: proposals and their pending-operation envelopes are pooled, so retaining
     /// <c>proposal.Logs</c> itself would alias a buffer that gets recycled. The <see cref="RaftLog"/>
@@ -700,8 +746,10 @@ internal sealed class LogApplicator
         deferredLeaderApplies[minLogIndex] = new List<RaftLog>(logs);
 
         if (logger.IsEnabled(LogLevel.Debug))
-            logger.LogDebug("[{LocalEndpoint}/{PartitionId}/{State}] Deferring apply of batch starting at {MinLogIndex}: an earlier proposal below it is still in flight (applied cursor {LastApplied}).",
-                host.LocalEndpoint, host.PartitionId, coreState.NodeState, minLogIndex, coreState.LastAppliedIndex);
+            logger.LogDebug("[{LocalEndpoint}/{PartitionId}/{State}] Deferring apply of batch starting at {MinLogIndex}: {Reason} (applied cursor {LastApplied}).",
+                host.LocalEndpoint, host.PartitionId, coreState.NodeState, minLogIndex,
+                consumerAppliesHeld ? "consumer applies are held" : "an earlier proposal below it is still in flight",
+                coreState.LastAppliedIndex);
     }
 
     /// <summary>
@@ -718,7 +766,9 @@ internal sealed class LogApplicator
         if (deferredLeaderApplies.Count == 0)
             return;
 
-        // Applies held (test hook): the parked batches stay parked and are flushed on resume.
+        // Applies held: the parked batches stay parked and are flushed on resume. That includes the
+        // batches that were committed during the hold (ApplyOrDeferLeaderBatchAsync), which the
+        // resume cannot always read back from the log.
         if (consumerAppliesHeld)
             return;
 
@@ -751,6 +801,9 @@ internal sealed class LogApplicator
     /// a permanent hole in the leader's applied sequence (the Jepsen Log Matching violation).
     /// Batches parked here are flushed in id order by <see cref="FlushDeferredLeaderAppliesAsync"/>
     /// as the blocking proposals resolve (commit or rollback).
+    ///
+    /// <para>Also holds every batch the leader commits or rolls back while consumer applies are
+    /// held (<see cref="ApplyOrDeferLeaderBatchAsync"/>); the resume flushes those.</para>
     /// </summary>
     private readonly SortedDictionary<long, List<RaftLog>> deferredLeaderApplies = [];
 
