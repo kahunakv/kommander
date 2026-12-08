@@ -736,13 +736,25 @@ internal sealed class WalCompletionRouter
         }
 
         proposal.SetState(RaftProposalState.Committed);
+
+        // The frontier advances before anyone can learn that the entry is committed. The lease
+        // path of a leadership confirmation runs off this thread (TryConfirmLeadershipFast and
+        // WaitForAppliedFrontierAsync in RaftPartitionStateMachine): it reads this frontier, then
+        // the applied frontier, and confirms when the second covers the first. That is a proof
+        // that every acknowledged entry is applied only while no caller holds an acknowledgement
+        // for an entry above the frontier. The waiter's continuation runs on another thread as
+        // soon as it completes, so answering first left a window in which a caller confirmed on
+        // the old frontier and read a state without its own entry (Kahuna, WalSingleFsyncCommit
+        // off). The entry is committed here on every path, so the advance publishes nothing
+        // early; a confirmation that reads the new frontier waits for the apply below, which is
+        // the correct answer. Same order as ProposalRegistry.TryReleaseTicketOnQuorumDurable.
+        if (maxLogIndex > coreState.LocalCommittedIndex)
+            coreState.LocalCommittedIndex = maxLogIndex;
+
         // Unblock event-driven waiters on the public write path. If TryReleaseTicketOnQuorumDurable
         // already fired on the fast path (WalSingleFsyncCommit + autoCommit), TrySetResult is a no-op.
         proposals.CompleteWaiterOnSuccess(proposal, maxLogIndex, ProposalReplySite.CommitCompletion);
         HLCTimestamp currentTime = host.HybridLogicalClock.TrySendOrLocalEvent(host.LocalNodeId);
-
-        if (maxLogIndex > coreState.LocalCommittedIndex)
-            coreState.LocalCommittedIndex = maxLogIndex;
 
         // Send committed entries to ALL peers (voters + learners). proposal.Nodes only tracks
         // quorum voters; learners were excluded from quorum but still need log delivery so their

@@ -324,6 +324,9 @@ internal sealed class ProposalRegistry
         if (!ReleasesTicketAtQuorum(proposal))
             return;
 
+        // Frontier first, answer second: an off-thread leadership confirmation must never see a
+        // caller that holds an acknowledgement for an entry above the frontier. The commit
+        // completion keeps the same order (WalCompletionRouter.ApplyLeaderCommitAsync).
         if (proposal.LastLogIndex > coreState.LocalCommittedIndex)
             coreState.LocalCommittedIndex = proposal.LastLogIndex;
 

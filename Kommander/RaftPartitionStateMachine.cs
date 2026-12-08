@@ -301,6 +301,13 @@ public sealed class RaftPartitionStateMachine
     /// <para><b>Read order matters:</b> the commit frontier is read BEFORE the applied frontier.
     /// The commit index is monotonic, so <c>applied &gt;= committed</c> under that order proves
     /// every entry acknowledged before this call is applied; the reverse order could miss one.</para>
+    /// <para><b>The proof has a second premise:</b> no proposer holds an acknowledgement for an
+    /// entry above the commit frontier. The leader therefore advances
+    /// <see cref="RaftPartitionCoreState.LocalCommittedIndex"/> BEFORE it completes a proposal's
+    /// waiter, at both sites that answer a committed entry
+    /// (<c>ProposalRegistry.TryReleaseTicketOnQuorumDurable</c> and
+    /// <c>WalCompletionRouter.ApplyLeaderCommitAsync</c>). A site that answers first lets a caller
+    /// that confirms directly after its answer read a state without its own entry.</para>
     /// </summary>
     internal bool TryConfirmLeadershipFast()
     {

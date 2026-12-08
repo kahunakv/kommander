@@ -10,8 +10,16 @@ namespace Kommander.Consensus;
 /// but has not yet answered.
 ///
 /// <para><b>What is held, and what is not.</b> Only the reply. By the time a success completion
-/// reaches this type the entry is durable on a quorum, the commit markers have been fanned out,
-/// the leader has applied it locally and the commit frontier has advanced. Holding the executor
+/// reaches this type the entry is durable on a quorum. At the two sites that answer a committed
+/// entry (<see cref="ProposalReplySite.QuorumDurableFastPath"/> and
+/// <see cref="ProposalReplySite.CommitCompletion"/>) the leader's commit frontier also covers it:
+/// both advance the frontier before they offer the completion here, because an off-thread
+/// leadership confirmation trusts that no caller is answered above the frontier. At
+/// <see cref="ProposalReplySite.ManualProposeQuorum"/> the entry is not committed yet, and the
+/// frontier advances on its later commit completion. The rest of the commit is <b>not</b> done at
+/// any site. The commit-marker fan-out to the peers and the leader's local apply run after the
+/// offer, on the same executor turn or on the commit completion that follows an earlier release,
+/// and the hold does not stop them. Holding the executor
 /// turn instead would model a stalled leader, which is a different fault and already testable.
 /// Failure completions (rollback, leader loss, pool drain) are never held: holding a failure would
 /// mask the very outcome a test asserts.</para>
