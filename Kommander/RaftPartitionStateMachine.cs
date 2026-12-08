@@ -2643,7 +2643,9 @@ public sealed class RaftPartitionStateMachine
     /// The demotion shared by the step-downs for a local storage fault (a stalled write, a fail-stopped
     /// engine): same-term voluntary demotion with the bookkeeping of <see cref="StepDownAsync"/>, every
     /// waiting caller answered so it re-routes to the successor, and a step-down notice to
-    /// <paramref name="stepDownTarget"/> when there is one.
+    /// <paramref name="stepDownTarget"/> when there is one. A caller whose WAL write is still pending
+    /// is answered <see cref="RaftOperationStatus.ProposalOutcomeUnknown"/>, never a definite refusal:
+    /// the write completes later and a later leader can commit it.
     /// </summary>
     private async Task DemoteOnLocalStorageFaultAsync(RaftNode? stepDownTarget, HLCTimestamp currentTime, long nowTicks)
     {
@@ -2663,22 +2665,25 @@ public sealed class RaftPartitionStateMachine
         coreState.LastProposalAtTicks = 0;
         coreState.SetQuiesced(false);
 
-        // The proposals stuck behind the stalled write are still pending WAL operations, not active
-        // proposals: they have no quorum waiter yet, so FailAllActiveProposalWaiters does not reach their
-        // callers and they would sit until the reply timeout — the very wait this step-down exists to
-        // cut. One that was not fanned out can never commit now that this node has stepped down: answer
-        // it NodeIsNotLeader so the caller re-routes to the successor. One sent to the peers when its
-        // write was queued (RaftConfiguration.FanOutBeforeLocalWrite) may still be committed by the
-        // successor, so its caller gets ProposalOutcomeUnknown, never a definite refusal. The operations
-        // stay tracked for the completion's leader-state fence.
-        List<(ulong CorrelationId, bool FannedOut)> stalledCallers = proposals.DetachPendingLeaderProposeReplies();
-        foreach ((ulong correlationId, bool fannedOut) in stalledCallers)
-            CompleteReply(correlationId, new(RaftResponseType.None,
-                fannedOut ? RaftOperationStatus.ProposalOutcomeUnknown : RaftOperationStatus.NodeIsNotLeader, 0L));
+        // The operations stuck behind the faulted write (a propose, a checkpoint, the commit or the
+        // rollback of a proposal that reached quorum) are still pending WAL operations: their callers
+        // wait on the write's completion, not on a quorum waiter, so FailAllActiveProposalWaiters does
+        // not reach them and they would sit until the reply timeout — the very wait this step-down
+        // exists to cut. They are answered here with the answer their completion's leader-state fence
+        // would give, ProposalOutcomeUnknown, and never NodeIsNotLeader, which callers read as
+        // "nothing was appended". None of them is a definite refusal: the write is still queued and
+        // lands in this node's log when the engine answers, and this node may win a later term and
+        // commit it. A pending commit is certain to take effect under any successor, because its
+        // proposal reached quorum — answering it NodeIsNotLeader told CamusDB that a DROP TABLE was
+        // not committed six seconds before every node applied it. The operations stay tracked for
+        // the completion's leader-state fence.
+        List<ulong> stalledCallers = proposals.DetachPendingLeaderReplies();
+        foreach (ulong correlationId in stalledCallers)
+            CompleteReply(correlationId, new(RaftResponseType.None, RaftOperationStatus.ProposalOutcomeUnknown, 0L));
 
         if (stalledCallers.Count > 0)
             logger.LogWarning(
-                "[{LocalEndpoint}/{PartitionId}/{State}] Released {Count} proposal(s) waiting on the stalled WAL write as NodeIsNotLeader so their callers re-route to the successor",
+                "[{LocalEndpoint}/{PartitionId}/{State}] Released {Count} caller(s) waiting on a pending WAL write as ProposalOutcomeUnknown: the entries may still commit under a later leader",
                 host.LocalEndpoint, host.PartitionId, coreState.NodeState, stalledCallers.Count);
 
         await host.InvokeLeaderChanged(host.PartitionId, "").ConfigureAwait(false);

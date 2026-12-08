@@ -404,7 +404,7 @@ The transport entry points are for communication adapters and endpoint handlers.
 
 Election timing measures the network liveness of a leader only, and a leader on a paused disk can send heartbeats. `WalStallStepDownTimeout` is the bound that moves leadership off such a node.
 
-- A leader whose oldest WAL write is unanswered past the timeout steps down in the same term. Its waiting proposals fail at once, which lets callers re-route.
+- A leader whose oldest WAL write is unanswered past the timeout steps down in the same term. Its waiting callers are answered at once, which lets them re-route. A caller whose WAL write is still pending (a proposal, a checkpoint, a `CommitLogs` or a `RollbackLogs`) gets `ProposalOutcomeUnknown`, because a later leader can commit the entries.
 - It notifies the most caught-up peer, and that peer's election starts within a round trip.
 - It does not campaign again until the write completes.
 

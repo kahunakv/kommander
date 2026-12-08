@@ -615,7 +615,7 @@ internal sealed class WalCompletionRouter
     /// </para>
     /// <para>
     /// Leader-state fenced like <see cref="CompleteLeaderPropose"/>: a completion that lands after
-    /// a step-down answers its caller with <c>NodeIsNotLeader</c> and fans out nothing, because a
+    /// a step-down answers its caller with <c>ProposalOutcomeUnknown</c> and fans out nothing, because a
     /// non-leader's broadcast carries the term this node holds at fan-out time and can depose the
     /// term's real leader (the zombie same-term broadcast).
     /// </para>
@@ -918,7 +918,7 @@ internal sealed class WalCompletionRouter
     /// it targets ids the follower already saw during the anchored propose, and adding a WAL term
     /// read on this completion path would stall propagation. LMP remains enforced on propose/backfill.
     /// Leader-state fenced like <see cref="CompleteLeaderCommit"/>: after a step-down the caller is
-    /// answered with <c>NodeIsNotLeader</c> and nothing is fanned out.
+    /// answered with <c>ProposalOutcomeUnknown</c> and nothing is fanned out.
     /// </summary>
     private async Task CompleteLeaderRollback(RaftWalCompletion completion, RaftPendingWalOperation? pending)
     {

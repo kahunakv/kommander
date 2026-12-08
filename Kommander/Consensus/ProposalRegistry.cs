@@ -435,19 +435,29 @@ internal sealed class ProposalRegistry
     public void TrackPending(long operationId, RaftPendingWalOperation pending) => pendingWalOperations[operationId] = pending;
 
     /// <summary>
-    /// Detaches and returns the reply correlation ids of every pending leader-propose WAL operation — a
-    /// proposal this node accepted whose local write the storage engine has not yet answered — so the
-    /// caller can be answered at once instead of waiting out the reply timeout. <c>FannedOut</c> says
-    /// whether the peers already have the batch (<see cref="RaftConfiguration.FanOutBeforeLocalWrite"/>):
-    /// such an entry can still be committed by the next leader, so its caller must be told the outcome
-    /// is unknown. One that was not fanned out can never commit once this node has stepped down. The
-    /// operations stay tracked so the completion, whenever the engine answers, is still routed through
-    /// the leader-state fence; with the reply detached it answers nobody twice. Follower appends (which
-    /// carry the sending leader's endpoint) are left untouched.
+    /// Detaches and returns the reply correlation id of every pending leader WAL operation that has a
+    /// caller: a propose or a checkpoint this node accepted, and a commit or a rollback of a proposal
+    /// that reached quorum, whose local write the storage engine has not yet answered. The caller can
+    /// then be answered at once instead of waiting out the reply timeout.
+    ///
+    /// <para><b>Every one of these has an open outcome</b>, so the only truthful early answer is
+    /// <see cref="RaftOperationStatus.ProposalOutcomeUnknown"/>, the answer the completion's own
+    /// leader-state fence gives. The write is still queued and lands in this node's log when the
+    /// engine answers; this node may win a later term and commit what it then holds (Raft §5.4.2).
+    /// A pending commit or rollback is the strongest case: its proposal reached quorum, so a majority
+    /// holds the entries and <i>any</i> next leader commits them. The method used to return a
+    /// fanned-out flag so the caller could answer the rest <c>NodeIsNotLeader</c>; a commit marker
+    /// write never carries that flag, so a stalled <c>CommitLogs</c> was refused as "nothing was
+    /// committed" and its entry committed under the next term (CamusDB dropped a table its client
+    /// was told still existed).</para>
+    ///
+    /// <para>The operations stay tracked so the completion, whenever the engine answers, is still
+    /// routed through the leader-state fence; with the reply detached it answers nobody twice.
+    /// Follower appends (which carry the sending leader's endpoint) are left untouched.</para>
     /// </summary>
-    public List<(ulong CorrelationId, bool FannedOut)> DetachPendingLeaderProposeReplies()
+    public List<ulong> DetachPendingLeaderReplies()
     {
-        List<(ulong, bool)> detached = [];
+        List<ulong> detached = [];
 
         foreach (RaftPendingWalOperation pending in pendingWalOperations.Values)
         {
@@ -455,7 +465,7 @@ internal sealed class ProposalRegistry
                 continue;
 
             pending.ReplyCorrelationId = null;
-            detached.Add((correlationId, pending.FannedOutBeforeWrite));
+            detached.Add(correlationId);
         }
 
         return detached;

@@ -353,6 +353,180 @@ public sealed class TestWalStallStepDown
         }
     }
 
+    /// <summary>
+    /// Records, per node, the payload of every "Greeting" entry the consumer was handed, so a test can
+    /// tell that an entry took effect and not only that it sits in a log.
+    /// </summary>
+    private static Dictionary<IRaft, HashSet<string>> TrackApplied(IEnumerable<IRaft> nodes)
+    {
+        Dictionary<IRaft, HashSet<string>> applied = [];
+
+        foreach (IRaft node in nodes)
+        {
+            HashSet<string> seen = [];
+            applied[node] = seen;
+
+            node.OnReplicationReceived += (partitionId, log) =>
+            {
+                if (partitionId == Partition && log.LogType == "Greeting" && log.LogData is not null)
+                    lock (seen) seen.Add(global::System.Text.Encoding.UTF8.GetString(log.LogData));
+
+                return Task.FromResult(true);
+            };
+        }
+
+        return applied;
+    }
+
+    private static bool HasApplied(Dictionary<IRaft, HashSet<string>> applied, IRaft node, string payload)
+    {
+        HashSet<string> seen = applied[node];
+        lock (seen) return seen.Contains(payload);
+    }
+
+    /// <summary>
+    /// A manual two-phase proposal reached quorum, and its <c>CommitLogs</c> then met a stalled disk:
+    /// the commit marker write was pending when the stall step-down fired. The step-down answered that
+    /// caller <c>NodeIsNotLeader</c> ("nothing was committed, retry"), and the entry then committed
+    /// under the next term, because a majority already held it. CamusDB told a client that a
+    /// <c>DROP TABLE</c> had not happened while every node dropped the table (Caraxes ddl-contended,
+    /// 2026-12-02). The caller must be told the outcome is unknown, and the second half of the test
+    /// shows that this is the true answer: the entry is applied on every replica.
+    /// </summary>
+    [Fact]
+    public async Task CommitPendingOnTheStalledWrite_IsAnsweredOutcomeUnknown_AndTheEntryCommitsUnderTheSuccessor()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (IRaft[] nodes, Dictionary<IRaft, GatedWal> wals) = await AssembleAsync(new TempFileLogger<IRaft>(), ct);
+        Dictionary<IRaft, HashSet<string>> applied = TrackApplied(nodes);
+
+        try
+        {
+            IRaft leader = await WaitForLeaderAsync(nodes, ct);
+            GatedWal leaderWal = wals[leader];
+
+            // Phase one on a healthy disk: Success here means a quorum holds the entry.
+            RaftReplicationResult proposed = await leader.ReplicateLogs(Partition, "Greeting", "schema-change"u8.ToArray(), autoCommit: false, cancellationToken: ct);
+            Assert.True(proposed.Success, $"the manual propose failed: {proposed.Status}");
+
+            // The disk stops answering, and phase two hands it the commit marker write.
+            leaderWal.Stall();
+            Task<(bool success, RaftOperationStatus status, long commitLogId)> stalledCommit = leader.CommitLogs(Partition, proposed.TicketId, ct);
+
+            IRaft successor = await WaitForLeaderAsync(nodes, ct, not: leader, timeoutMs: 5_000);
+
+            (bool committed, RaftOperationStatus commitStatus, _) = await stalledCommit.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.True(leaderWal.BlockedWrites > 0, "the commit caller must be answered by the step-down while the marker write is still pending");
+            Assert.False(committed, "a commit whose marker write never completed under this leadership must not report success");
+
+            // The proposal reached quorum, so the next leader commits it: a definite refusal is a lie.
+            Assert.Equal(RaftOperationStatus.ProposalOutcomeUnknown, commitStatus);
+
+            // The successor commits what it inherited when its own term's first entry commits.
+            RaftReplicationResult after = await successor.ReplicateLogs(Partition, "Greeting", "after-failover"u8.ToArray(), cancellationToken: ct);
+            Assert.True(after.Success, $"replication on the successor failed: {after.Status}");
+
+            leaderWal.Release();
+
+            RaftReplicationResult healed = await successor.ReplicateLogs(Partition, "Greeting", "healed"u8.ToArray(), cancellationToken: ct);
+            Assert.True(healed.Success, $"replication after the heal failed: {healed.Status}");
+
+            await WaitUntilAsync(
+                () => nodes.All(n => HasApplied(applied, n, "schema-change")),
+                timeoutMs: 15_000,
+                what: $"the entry whose commit caller was released must be applied on every replica; applied on [{string.Join(",", nodes.Where(n => HasApplied(applied, n, "schema-change")).Select(n => n.GetLocalEndpoint()))}]",
+                ct);
+        }
+        finally
+        {
+            foreach (GatedWal wal in wals.Values)
+                wal.Release();
+
+            await LeaveAllAsync(nodes);
+            foreach (GatedWal wal in wals.Values)
+                wal.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// A propose that was not sent to the peers before its local write (here: a partition with no
+    /// voter peer, so there is nobody to send it to) was the one case the step-down still answered
+    /// <c>NodeIsNotLeader</c>, on the reasoning that it "can never commit now that this node has
+    /// stepped down". The write is still queued: it lands in this node's log when the disk answers,
+    /// this node may lead again, and a leader commits what it inherited. On a single voter that is
+    /// certain, which makes it the deterministic form of the case.
+    /// </summary>
+    [Fact]
+    public async Task ProposeNotSentToPeers_IsAnsweredOutcomeUnknown_AndCommitsWhenTheSameNodeLeadsAgain()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        TempFileLogger<IRaft> logger = new();
+
+        InMemoryCommunication communication = new();
+        GatedWal wal = new(new InMemoryWAL(logger));
+
+        RaftConfiguration config = new()
+        {
+            NodeName = "stall-solo",
+            NodeId = 9,
+            Host = "localhost",
+            Port = 8209,
+            InitialPartitions = Partition,
+            HeartbeatInterval = TimeSpan.FromMilliseconds(50),
+            RecentHeartbeat = TimeSpan.FromMilliseconds(25),
+            VotingTimeout = TimeSpan.FromMilliseconds(250),
+            CheckLeaderInterval = TimeSpan.FromMilliseconds(25),
+            UpdateNodesInterval = TimeSpan.FromMilliseconds(100),
+            TimerInitialDelay = TimeSpan.FromMilliseconds(25),
+            StartElectionTimeout = 100,
+            EndElectionTimeout = 250,
+            EnableQuiescence = false,
+            WalStallStepDownTimeout = StepDownBound,
+            WalStallWarnThreshold = TimeSpan.FromMilliseconds(100),
+        };
+
+        IRaft node = new RaftManager(config, new StaticDiscovery([]), wal, communication, new HybridLogicalClock(), logger);
+        communication.SetNodes(new() { ["localhost:8209"] = node });
+
+        Dictionary<IRaft, HashSet<string>> applied = TrackApplied([node]);
+
+        try
+        {
+            await node.UpdateNodes();
+            await node.JoinCluster(ct);
+            await WaitForLeaderAsync([node], ct);
+
+            RaftReplicationResult before = await node.ReplicateLogs(Partition, "Greeting", "before"u8.ToArray(), cancellationToken: ct);
+            Assert.True(before.Success, $"baseline replication failed: {before.Status}");
+
+            wal.Stall();
+            Task<RaftReplicationResult> stalledProposal = node.ReplicateLogs(Partition, "Greeting", "during"u8.ToArray(), cancellationToken: ct);
+
+            RaftReplicationResult stalledResult = await stalledProposal.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.True(wal.BlockedWrites > 0, "the caller must be answered by the step-down while the propose write is still pending");
+            Assert.False(stalledResult.Success, "a proposal whose leader stepped down mid-write must not report success");
+            Assert.Equal(RaftOperationStatus.ProposalOutcomeUnknown, stalledResult.Status);
+
+            // The disk heals: the queued write lands, the node leads again, and it commits the entry
+            // whose caller it released. A NodeIsNotLeader answer would have said this cannot happen.
+            wal.Release();
+
+            await WaitForLeaderAsync([node], ct);
+
+            await WaitUntilAsync(
+                () => HasApplied(applied, node, "during"),
+                timeoutMs: 15_000,
+                what: "the entry whose propose caller was released must commit once the same node leads again",
+                ct);
+        }
+        finally
+        {
+            wal.Release();
+            await LeaveAllAsync([node]);
+            wal.Dispose();
+        }
+    }
+
     [Fact]
     public async Task WatchdogDisabled_StalledLeaderKeepsLeadership()
     {

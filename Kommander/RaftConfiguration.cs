@@ -998,7 +998,9 @@ public class RaftConfiguration
     /// disk has paused keeps heartbeating, so its followers never elect, while every proposal it
     /// accepts waits on an fsync that is not coming. This watchdog measures its <i>durability</i>
     /// liveness instead: once the oldest pending WAL write for a partition is older than this, the
-    /// leader demotes itself in the same term, fails its waiting proposals so callers re-route, sends
+    /// leader demotes itself in the same term, answers its waiting callers so they re-route
+    /// (<see cref="RaftOperationStatus.ProposalOutcomeUnknown"/> for one whose write is still pending:
+    /// the entries may commit under a later leader), sends
     /// a step-down notice to the most caught-up peer so the successor's election starts within a
     /// round trip, and refuses to campaign again until its own write completes.
     /// <para>
