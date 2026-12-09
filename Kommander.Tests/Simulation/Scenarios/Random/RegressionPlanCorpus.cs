@@ -1,5 +1,3 @@
-using System.Globalization;
-
 namespace Kommander.Tests.Simulation.Scenarios.Random;
 
 /// <summary>
@@ -50,51 +48,22 @@ public static class RegressionPlanCorpus
     public static IReadOnlyList<RegressionPlan> Load() => Load(ConfiguredDirectory());
 
     /// <summary>
-    /// Loads every promoted plan in one folder.
-    ///
-    /// <para>A file that cannot be read throws rather than being skipped. A regression corpus that
-    /// quietly dropped an unreadable entry would report a green run over a plan nobody checked, and
-    /// the promoted plan is exactly the one somebody meant to keep.</para>
+    /// Loads every promoted plan in one folder. The loader is <see cref="PlanCorpus"/>: a file that
+    /// cannot be read throws rather than being skipped.
     /// </summary>
-    public static IReadOnlyList<RegressionPlan> Load(string directory)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(directory);
-
-        if (!Directory.Exists(directory))
-            return [];
-
-        List<RegressionPlan> plans = [];
-
-        foreach (string path in Directory.EnumerateFiles(directory, "*.plan.txt").Order(StringComparer.Ordinal))
-            plans.Add(Read(path));
-
-        return plans;
-    }
+    public static IReadOnlyList<RegressionPlan> Load(string directory) =>
+        PlanCorpus.Load<RandomScenarioActionKind>(directory).Select(ToRegression).ToList();
 
     /// <summary>Reads one promoted plan.</summary>
-    public static RegressionPlan Read(string path)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+    public static RegressionPlan Read(string path) =>
+        ToRegression(PlanCorpus.Read<RandomScenarioActionKind>(path));
 
-        string[] lines = File.ReadAllLines(path);
-
-        IReadOnlyDictionary<string, string> header = RandomScenarioPlan.ParseHeader(lines);
-        IReadOnlyList<RandomScenarioAction> actions = RandomScenarioPlan.Parse(lines);
-
-        if (actions.Count == 0)
-            throw new FormatException($"Promoted plan '{path}' holds no actions.");
-
-        if (!header.TryGetValue("seed", out string? seedText)
-            || !ulong.TryParse(seedText, NumberStyles.None, CultureInfo.InvariantCulture, out ulong seed))
-        {
-            throw new FormatException($"Promoted plan '{path}' does not name a seed.");
-        }
-
-        return new RegressionPlan(
-            Path.GetFileName(path),
-            seed,
-            RandomScenarioOptions.FromParameters(header),
-            actions,
-            header);
-    }
+    /// <summary>Turns the header back into the bounds the run was drawn under.</summary>
+    private static RegressionPlan ToRegression(PlanFile<RandomScenarioActionKind> file) =>
+        new(
+            file.Name,
+            file.Seed,
+            RandomScenarioOptions.FromParameters(file.Header),
+            file.Actions,
+            file.Header);
 }

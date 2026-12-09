@@ -1,6 +1,5 @@
 using Kommander.Tests.Simulation.Cluster;
 using Kommander.Tests.Simulation.Diagnostics;
-using Kommander.Tests.Simulation.Random;
 using Kommander.Tests.Simulation.Scenarios.Random;
 using Kommander.Tests.Simulation.Shrinking;
 using Microsoft.Extensions.Logging;
@@ -847,6 +846,7 @@ public sealed class TestRandomScenarios
         try
         {
             PlanShrinker shrinker = new(
+                RandomScenarioVocabulary.Instance,
                 new ClusterPlanOracle(seed, options, logger).AsOracle(),
                 ShrinkPolicy.Options());
 

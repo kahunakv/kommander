@@ -1,5 +1,3 @@
-using Kommander.Tests.Simulation.Random;
-using Kommander.Tests.Simulation.Replay;
 using Kommander.Tests.Simulation.Scenarios.Random;
 
 namespace Kommander.Tests.Simulation;

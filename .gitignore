@@ -29,3 +29,7 @@ nupkgs
 specs/
 .DS_Store
 formal/.tools/
+Kommander.Simulation/bin
+Kommander.Simulation/obj
+Kommander.Simulation.Tests/bin
+Kommander.Simulation.Tests/obj

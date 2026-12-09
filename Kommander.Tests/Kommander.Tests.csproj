@@ -35,6 +35,9 @@
 
     <ItemGroup>
       <ProjectReference Include="..\Kommander\Kommander.csproj" />
+      <!-- The packaged simulation primitives. The cluster harness, the Kommander fault vocabulary
+           and the scenario tests stay here; see Kommander.Simulation/README.md. -->
+      <ProjectReference Include="..\Kommander.Simulation\Kommander.Simulation.csproj" />
       <!-- Kommander.Server is referenced for KommanderServerBindingPolicy: the fail-closed startup
            rules (unauthenticated exposure, mTLS trust anchors, cleartext listener) are security
            policy and must be testable, which top-level statements in Program.cs are not. -->

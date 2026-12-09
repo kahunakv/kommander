@@ -14,6 +14,19 @@ This page is for whoever has to act on a failure.
 `DSTRandom` is excluded from the pull-request job on purpose. Its cost grows with the seed count, and
 a seed that fails is a lead to investigate rather than a verdict on the change under review.
 
+## Where the code lives
+
+The primitives are in the packable assembly `Kommander.Simulation`, so a consumer can run the same
+kind of simulation over its own nodes: the virtual clock, the simulated transport and write-ahead
+log, the seeded random source, the replay log, the plan format with its generator base and shrinker,
+the client-history checker, and the cluster invariant rules. `Kommander.Simulation/README.md` says
+how to use them.
+
+What stays here is specific to bare Kommander nodes: the cluster harness (`Cluster/`), the Kommander
+fault vocabulary and its runner (`Scenarios/Random/`), the invariant runner, the write-ahead trace,
+and the tests. `SimulationGlobalUsings.cs` keeps the old names: `RandomScenarioAction`, for example,
+is an alias of `ScenarioAction<RandomScenarioActionKind>`.
+
 ## Running it
 
 ```sh
@@ -127,8 +140,8 @@ worth knowing about:
   `KOMMANDER_DST_COMPACTION_SWEEP=1`. It skips rather than passes when the variable is unset, and it
   is not in the standing set while the one-in-eight wedge is an open question about the cadence.
 - `MaxImpairedNodes` is one. Two impaired nodes in a three-node cluster lose quorum, and a leader
-  without quorum waits ten **real** seconds inside its quorum wait. A search that reaches that state
-  stops exploring and starts paying.
+  without quorum waits `ProposalTimeout`, ten seconds of simulated time, inside its quorum wait. A
+  search that reaches that state stops exploring and spends its steps in the wait.
 
 - The snapshot-rescue sweep, `AGeneratedRunUnderSnapshotRescue_HoldsEveryCheck`, runs with the
   others in `DSTRandom`. Its first full run found a real defect: a backfill anchored exactly at the
@@ -190,9 +203,37 @@ random search keeps the default and treats any long leaderless window it reaches
 ## Snapshot transfer timeouts are simulated time
 
 Every simulated node sets `SnapshotTransferStepTimeout` to one second. The library measures that bound
-on the node's tick source, so it is one second of simulated time, about twenty steps. It used to be a
-real-time timer: a cluster ran hundreds of steps inside one real second, and whether a hung transfer
-step was abandoned inside a scenario's step budget depended on the speed of the machine.
+on the node's tick source, and it waits for the deadline with the tick source's `DelayAsync`, so it is
+one second of simulated time, about twenty steps. A hung step is abandoned when the harness moves the
+clock past the bound, and at no other moment. It used to be a real-time timer: a cluster ran hundreds
+of steps inside one real second, and whether a hung transfer step was abandoned inside a scenario's
+step budget depended on the speed of the machine.
+
+## The proposal path waits on simulated time
+
+Each wait that a client proposal or a leader change can reach reads the node's tick source:
+
+- the quorum wait (`ProposalTimeout`, ten seconds by default);
+- the deferred-reply bound of a propose, commit, rollback or checkpoint call (ten seconds);
+- the retry while a partition already has a proposal in flight (ten milliseconds);
+- the poll of `WaitForLeaderStableAsync`;
+- the applied-frontier wait of a lease read;
+- the snapshot transfer step timeout (above).
+
+So with the clock frozen, a proposal at a leader without a quorum stays pending. It answers
+`ProposalTimeout` once the harness has moved the clock past `ProposalTimeout`, which costs about two
+hundred cheap steps and not ten real seconds. `TestProposalWaitsOnSimulatedTime` shows both halves.
+
+The consequence for a harness: a client call that waits for time ends only if somebody steps the
+clock. `SimulationCluster.DriveAsync` does it. When a call makes no progress and no `StepAsync` or
+`RunUntilAsync` is running, it steps the cluster in 50 ms steps until the call ends, and counts them
+in `SimulationCluster.StallSteps`. A scenario that steps the cluster itself while a call is in flight
+is not disturbed: the extra steps happen only when the call is the one thing left.
+
+One wait stays on real time on purpose: the leadership-barrier drain loops in
+`RaftPartitionStateMachine` and `WalCompletionRouter`. They wait for write-ahead-log writes to land,
+and a driver completes those by pumping the write-ahead log, not by moving time. A wait on a frozen
+clock there would hold the executor for ever. The reason is written next to the code.
 
 A hung export stays armed through the heal phase. Ending the hang is the library's job, and a runner
 that ended it would repair the state the run is looking for.

@@ -790,6 +790,10 @@ internal sealed class WalCompletionRouter
             // watchdog measured on an injectable clock can be frozen by whoever injects it, and a
             // frozen watchdog is not a watchdog: the loop would burn real time forever while its
             // deadline never arrives. Deadline and wait must read the same clock.
+            // Kept on real time on purpose under deterministic simulation too: the loop waits for
+            // write-ahead-log writes to land, and a driver completes those by pumping the
+            // write-ahead log, not by moving time. A tick-source wait here would let a frozen
+            // simulated clock hold the executor for ever.
             long drainStartTicks = Stopwatch.GetTimestamp();
 
             while ((drainStatus =

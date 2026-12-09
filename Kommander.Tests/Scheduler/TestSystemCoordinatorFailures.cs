@@ -5,7 +5,6 @@ using Kommander.Discovery;
 using Kommander.Logging;
 using Kommander.System;
 using Kommander.System.Protos;
-using Kommander.Tests.Simulation.Time;
 using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;

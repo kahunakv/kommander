@@ -1,7 +1,6 @@
 using Kommander.Data;
 using Kommander.Tests.Simulation.Cluster;
 using Kommander.Tests.Simulation.Invariants;
-using Kommander.Tests.Simulation.Random;
 using Kommander.Tests.Simulation.Scenarios.Random;
 using Kommander.Tests.Simulation.Shrinking;
 using Microsoft.Extensions.Logging;
@@ -72,6 +71,7 @@ public sealed class TestPlanShrinkerAgainstACluster
         int candidates = 0;
 
         PlanShrinker shrinker = new(
+            RandomScenarioVocabulary.Instance,
             async (candidate, token) =>
             {
                 candidates++;

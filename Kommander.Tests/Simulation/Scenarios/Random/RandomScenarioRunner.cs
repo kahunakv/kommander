@@ -3,10 +3,6 @@ using Kommander.Tests.Simulation.Cluster;
 using Kommander.Tests.Simulation.History;
 using Kommander.Tests.Simulation.Diagnostics;
 using Kommander.Tests.Simulation.Invariants;
-using Kommander.Tests.Simulation.Random;
-using Kommander.Tests.Simulation.Replay;
-using Kommander.Tests.Simulation.Transport;
-using Kommander.Tests.Simulation.WAL;
 
 namespace Kommander.Tests.Simulation.Scenarios.Random;
 
@@ -716,8 +712,8 @@ public sealed class RandomScenarioRunner
     ///
     /// <para><b>Cost.</b> The write at the cut leader has no quorum. It resolves when the leader
     /// learns the new term after the heal, which is simulated time; in the worst case it waits the
-    /// library's ten real seconds of quorum wait. That is the price of the one write that can be
-    /// lost here.</para>
+    /// library's quorum timeout, ten seconds of simulated time that the harness steps through. That
+    /// is the price of the one write that can be lost here.</para>
     /// </summary>
     private async Task RunQuiescedLeaderOutageAsync(string endpoint, CancellationToken cancellationToken)
     {
@@ -1328,7 +1324,7 @@ public sealed class RandomScenarioRunner
         if (before is null)
             return;
 
-        WAL.SimulatedWAL store = Store(endpoint);
+        SimulatedWAL store = Store(endpoint);
         long covered = store.Snapshot().Partition(options.PartitionId)?.CoveredThrough ?? 0;
         long bound = Math.Min(before.Reported, before.LeaderCommit);
 
@@ -1600,9 +1596,9 @@ public sealed class RandomScenarioRunner
                         cancellationToken).ConfigureAwait(false);
 
                     // Never block on the call once the budget is spent. The library retries a
-                    // checkpoint refused as "active proposal" on the wall clock and resolves it
-                    // only through leader ticks, which this harness drives; a plain await here
-                    // stopped the stepping and could not complete (a leader churning under
+                    // checkpoint refused as "active proposal" after a wait on the simulated clock
+                    // and resolves it only through leader ticks, which this harness drives; a plain
+                    // await here stopped the stepping and could not complete (a leader churning under
                     // check-quorum consumed the budget with elections on one seed). The write may
                     // still land while later actions drive the cluster; its failure is observed,
                     // not thrown, because a budget overrun is a fact about this run's timing.
@@ -1726,7 +1722,7 @@ public sealed class RandomScenarioRunner
     /// problem.</para>
     ///
     /// <para><b>Why the window is measured in a couple of steps.</b> A leader with no quorum waits
-    /// ten <b>real</b> seconds inside its quorum wait. The window has to be shorter than the
+    /// ten seconds of simulated time inside its quorum wait. The window has to be shorter than the
     /// election timeout to keep the leader, and far shorter than that wait to keep the run cheap;
     /// two steps of simulated time is both.</para>
     ///
@@ -1898,7 +1894,7 @@ public sealed class RandomScenarioRunner
     private SimulationNode Node(string endpoint) =>
         cluster.Nodes.First(node => node.Endpoint == endpoint);
 
-    private WAL.SimulatedWAL Store(string endpoint) =>
+    private SimulatedWAL Store(string endpoint) =>
         Node(endpoint).SimulatedWal
         ?? throw new InvalidOperationException($"{endpoint} has no simulated store.");
 

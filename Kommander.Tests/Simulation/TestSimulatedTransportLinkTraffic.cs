@@ -1,5 +1,4 @@
 using Kommander.Data;
-using Kommander.Tests.Simulation.Transport;
 
 namespace Kommander.Tests.Simulation;
 

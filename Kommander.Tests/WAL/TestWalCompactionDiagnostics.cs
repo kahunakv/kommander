@@ -232,7 +232,7 @@ public sealed class TestWalCompactionDiagnostics : IDisposable
         // Zero removals per pass while the floor moves: the RocksDB whole-file reclamation shape.
         using GatedCheckpointWal wal = new(new InMemoryWAL(logger)) { SuppressCompaction = true };
         FloorProvider provider = new() { DurablyAppliedIndex = 0 };
-        Simulation.Time.VirtualTickSource clock = new();
+        VirtualTickSource clock = new();
 
         RaftWriteAhead writeAhead = CreateWriteAhead(
             wal, logger, partitionId, compactEveryOperations, out RaftManager manager, out RaftPartition partition,
@@ -296,7 +296,7 @@ public sealed class TestWalCompactionDiagnostics : IDisposable
         CapturingLogger logger = new();
         using InMemoryWAL wal = new(logger);
         FloorProvider provider = new() { DurablyAppliedIndex = 2 };
-        Simulation.Time.VirtualTickSource clock = new();
+        VirtualTickSource clock = new();
 
         RaftWriteAhead writeAhead = CreateWriteAhead(
             wal, logger, partitionId, compactEveryOperations, out RaftManager manager, out RaftPartition partition,

@@ -31,11 +31,12 @@ public sealed record RandomScenarioOptions
     ///
     /// <para><b>One, and the default is not timid.</b> A three-node cluster commits with two nodes,
     /// so one fault leaves every proposal fast and every commit reachable. Two faults remove the
-    /// quorum, and a proposal with no quorum does not fail quickly: it waits ten <b>real</b>
-    /// seconds inside <c>WaitForQuorum</c> before it reports a timeout. A run that loses quorum
-    /// therefore stops exploring and starts paying, which is the opposite of what a random search
+    /// quorum, and a proposal with no quorum does not fail quickly: it waits
+    /// <c>ProposalTimeout</c>, ten seconds of simulated time, inside <c>WaitForQuorum</c> before it
+    /// reports a timeout, and the harness has to step through all of it. A run that loses quorum
+    /// therefore stops exploring and starts waiting, which is the opposite of what a random search
     /// is for. Raise this only for a scenario written to study a cluster with no quorum, and
-    /// expect it to run in real seconds rather than simulated ones.</para>
+    /// expect it to spend most of its steps in that wait.</para>
     /// </summary>
     public int MaxImpairedNodes { get; init; } = 1;
 

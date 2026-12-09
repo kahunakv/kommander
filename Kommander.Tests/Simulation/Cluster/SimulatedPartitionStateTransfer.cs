@@ -291,34 +291,15 @@ public sealed class SimulatedPartitionStateTransfer : IRaftPartitionStateTransfe
         }
     }
 
-    /// <summary>The hash two nodes compare for one entry: FNV-1a over the type name and the payload.</summary>
-    public static ulong Hash(RaftLog log) => Hash(log.LogType, log.LogData);
-
     /// <summary>
-    /// The same hash from the type and payload alone, for a client history that knows what it sent
-    /// but holds no <see cref="RaftLog"/>.
+    /// The hash two nodes compare for one entry. Kept here for the call sites that read it from
+    /// the state transfer; the function itself is <see cref="EntryFingerprint"/>, which the
+    /// client-history checker uses too.
     /// </summary>
-    public static ulong Hash(string? logType, byte[]? logData)
-    {
-        const ulong offset = 14695981039346656037;
-        const ulong prime = 1099511628211;
+    public static ulong Hash(RaftLog log) => EntryFingerprint.Hash(log);
 
-        ulong hash = offset;
-
-        foreach (char character in logType ?? string.Empty)
-        {
-            hash ^= character;
-            hash *= prime;
-        }
-
-        foreach (byte value in logData ?? [])
-        {
-            hash ^= value;
-            hash *= prime;
-        }
-
-        return hash;
-    }
+    /// <summary>The same hash from the type and payload alone. See <see cref="EntryFingerprint"/>.</summary>
+    public static ulong Hash(string? logType, byte[]? logData) => EntryFingerprint.Hash(logType, logData);
 
     private bool TryConsumeHang()
     {

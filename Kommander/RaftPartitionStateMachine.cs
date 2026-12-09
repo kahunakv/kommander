@@ -370,8 +370,9 @@ public sealed class RaftPartitionStateMachine
     /// </summary>
     internal async ValueTask<bool> WaitForAppliedFrontierAsync(long leaseTerm, long readIndex, CancellationToken cancellationToken)
     {
+        IMonotonicTickSource tickSource = host.Configuration.TickSource;
         long deadlineTicks = host.GetMonotonicTimestamp()
-            + (long)(host.Configuration.LeadershipConfirmationTimeout.TotalSeconds * Stopwatch.Frequency);
+            + (long)(host.Configuration.LeadershipConfirmationTimeout.TotalSeconds * tickSource.Frequency);
 
         // One pass per wake. A covering advance ends the loop on the next test (the frontier is
         // monotonic); a lease-death release wakes the reader below its index, and the lease check
@@ -400,7 +401,10 @@ public sealed class RaftPartitionStateMachine
 
             try
             {
-                await waiter.Covered.WaitAsync(TimeSpan.FromSeconds(remainingTicks / (double)Stopwatch.Frequency), cancellationToken).ConfigureAwait(false);
+                // The remaining time is waited on the tick source that measured it. A real-time
+                // wait here let a frozen simulated clock still expire the read on the machine's
+                // speed.
+                await tickSource.WaitAsync(waiter.Covered, TimeSpan.FromSeconds(remainingTicks / (double)tickSource.Frequency), cancellationToken).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
@@ -1741,6 +1745,10 @@ public sealed class RaftPartitionStateMachine
             // watchdog measured on an injectable clock can be frozen by whoever injects it, and a
             // frozen watchdog is not a watchdog: the loop would burn real time forever while its
             // deadline never arrives. Deadline and wait must read the same clock.
+            // Kept on real time on purpose under deterministic simulation too: the loop waits for
+            // write-ahead-log writes to land, and a driver completes those by pumping the
+            // write-ahead log, not by moving time. A tick-source wait here would let a frozen
+            // simulated clock hold the executor for ever.
             long drainDeadlineTicks = Stopwatch.GetTimestamp();
 
             bool drainCovered = true;

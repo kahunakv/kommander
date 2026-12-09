@@ -1,8 +1,5 @@
 using Kommander.Data;
 using Kommander.Diagnostics;
-using Kommander.Tests.Simulation.Time;
-using Kommander.Tests.Simulation.Transport;
-using Kommander.Tests.Simulation.WAL;
 using Microsoft.Extensions.Logging;
 
 namespace Kommander.Tests.Simulation.Cluster;
@@ -375,6 +372,76 @@ public sealed class SimulationCluster : IAsyncDisposable
         CancellationToken cancellationToken,
         bool deliverMessages = true)
     {
+        Interlocked.Increment(ref activeSteppers);
+
+        try
+        {
+            await stepGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+            try
+            {
+                await StepCoreAsync(advanceMilliseconds, deliverMessages, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                stepGate.Release();
+            }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref activeSteppers);
+        }
+    }
+
+    /// <summary>
+    /// Callers that are advancing simulated time right now: a <see cref="StepAsync"/> in progress, or
+    /// a <see cref="RunUntilAsync"/> loop, which counts for its whole run so that a check between
+    /// two of its steps also counts. A stalled client call steps the clock itself only when this is
+    /// zero. See <see cref="AwaitWhileSteppingAsync"/>.
+    /// </summary>
+    private int activeSteppers;
+
+    /// <summary>
+    /// Admits one step at a time. A stalled client call can step the clock from its own flow, and
+    /// two steps that ran together would tick the same nodes and deliver the same wire at once.
+    /// </summary>
+    private readonly SemaphoreSlim stepGate = new(1, 1);
+
+    /// <summary>
+    /// Steps that a stalled client call ran on its own because nobody else was advancing time. A
+    /// run that reports many of them spent its time in a wait that only simulated time ends, such as
+    /// a proposal at a leader without a quorum.
+    /// </summary>
+    public long StallSteps => Interlocked.Read(ref stallSteps);
+
+    private long stallSteps;
+
+    /// <summary>Simulated milliseconds of each step that a stalled client call runs.</summary>
+    private const long StallStepMilliseconds = 50;
+
+    /// <summary>
+    /// Steps a stalled client call may run before it is declared stuck: sixty simulated seconds. A
+    /// client call is bounded by <see cref="RaftConfiguration.ProposalTimeout"/> plus the
+    /// deferred-reply bound, both ten seconds by default and both measured on the simulated clock,
+    /// so a call that outlives this bound waits on something that time does not end.
+    /// </summary>
+    private const int MaxStallSteps = 1_200;
+
+    /// <summary>
+    /// Real time a client call may make no progress, in threaded mode, before the harness decides it
+    /// waits for simulated time. The nodes' own threads finish a healthy call in well under this.
+    /// </summary>
+    private static readonly TimeSpan StallGrace = TimeSpan.FromMilliseconds(20);
+
+    /// <summary>
+    /// Idle driving rounds, in driven mode, before the harness decides a client call waits for
+    /// simulated time. More than one, because a call whose last continuation is still queued on the
+    /// thread pool looks idle for a moment.
+    /// </summary>
+    private const int StallIdleRounds = 10;
+
+    private async Task StepCoreAsync(long advanceMilliseconds, bool deliverMessages, CancellationToken cancellationToken)
+    {
         if (advanceMilliseconds > 0)
             Clock.AdvanceBy(advanceMilliseconds);
 
@@ -586,15 +653,15 @@ public sealed class SimulationCluster : IAsyncDisposable
             if (drain is not null)
                 work += await drain.ConfigureAwait(false);
 
-            inFlightDrains[index] = nodes[index].Manager.PumpExecutorsAsync().AsTask();
+            inFlightDrains[index] = nodes[index].Manager.SchedulingDriver.PumpExecutorsAsync().AsTask();
         }
 
         // Storage first: a completion posted here becomes executor work on the next round.
         foreach (SimulationNode node in nodes)
-            work += node.Manager.PumpWriteAheadLog();
+            work += node.Manager.SchedulingDriver.PumpWriteAheadLog();
 
         foreach (SimulationNode node in nodes)
-            work += await node.Manager.FlushTransportAsync().ConfigureAwait(false);
+            work += await node.Manager.SchedulingDriver.FlushTransportAsync().ConfigureAwait(false);
 
         if (deliverMessages)
             work += await Transport.DeliverAll().ConfigureAwait(false);
@@ -650,31 +717,127 @@ public sealed class SimulationCluster : IAsyncDisposable
     /// started. Reading a partition view posts a request to an executor. Proposing an entry waits
     /// for a replication round trip. Awaiting either without driving would wait forever, because
     /// the awaiting thread is the only one that could serve it.</para>
+    ///
+    /// <para><b>Why a call can also need simulated time.</b> The waits of the proposal path read the
+    /// simulated clock: the quorum wait, the deferred-reply bound, the retry while a proposal is
+    /// already in flight. A proposal at a leader without a quorum ends only when
+    /// <see cref="RaftConfiguration.ProposalTimeout"/> of simulated time has passed. So when the call
+    /// makes no progress and nobody else is advancing time, this steps the cluster itself. See
+    /// <see cref="AwaitWhileSteppingAsync"/>.</para>
     /// </summary>
     public async Task<T> DriveAsync<T>(Func<Task<T>> operation, CancellationToken cancellationToken)
     {
         Task<T> task = operation();
 
         if (!Options.DrivenScheduling)
+        {
+            await AwaitWhileSteppingAsync(task, cancellationToken).ConfigureAwait(false);
             return await task.ConfigureAwait(false);
+        }
 
         await DriveUntilAsync(() => task.IsCompleted, cancellationToken).ConfigureAwait(false);
         return await task.ConfigureAwait(false);
     }
 
     /// <summary>
+    /// Waits for <paramref name="task"/>, and steps the clock while it is stalled and nobody else
+    /// steps it. Threaded mode only: there the nodes' own threads do the work, and the only thing
+    /// this caller can add is time.
+    ///
+    /// <para><b>Why only when nobody else is stepping.</b> A scenario often starts a call and then
+    /// steps the cluster itself until the call ends, with its own checks between the steps. Extra
+    /// steps from here would run between the scenario's steps and change what it measures. So this
+    /// waits while a <see cref="StepAsync"/> or a <see cref="RunUntilAsync"/> is in progress, and
+    /// steps only when the call is the one thing left in the run, such as an await after the
+    /// scenario's own step budget ran out.</para>
+    ///
+    /// <para>Before this existed, such an await cost ten real seconds of the quorum wait, because
+    /// that wait measured real time. Now the wait measures simulated time and costs a few hundred
+    /// cheap steps.</para>
+    /// </summary>
+    private async Task AwaitWhileSteppingAsync(Task task, CancellationToken cancellationToken)
+    {
+        if (task.IsCompleted)
+            return;
+
+        int steps = 0;
+        TimeSpan wait = StallGrace;
+
+        while (!task.IsCompleted)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            await Task.WhenAny(task, Task.Delay(wait, cancellationToken)).ConfigureAwait(false);
+
+            if (task.IsCompleted || Volatile.Read(ref activeSteppers) > 0)
+                continue;
+
+            if (++steps > MaxStallSteps)
+                throw StuckOnTime();
+
+            await StepForStallAsync(cancellationToken).ConfigureAwait(false);
+
+            // The call already waited its grace once. From here on, a step is what moves it.
+            wait = TimeSpan.FromMilliseconds(1);
+        }
+    }
+
+    /// <summary>One step of <see cref="StallStepMilliseconds"/>, run for a stalled client call.</summary>
+    private async Task StepForStallAsync(CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref stallSteps);
+        await StepAsync(StallStepMilliseconds, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static InvalidOperationException StuckOnTime() =>
+        new($"A client call did not finish within {MaxStallSteps} steps of {StallStepMilliseconds} " +
+            "simulated milliseconds. It waits on something that simulated time does not end.");
+
+    /// <summary>
     /// Drives the cluster until <paramref name="condition"/> holds.
     ///
     /// <para>Shared by <see cref="DriveAsync{T}"/> and by the batched view read, so several
     /// operations started together are carried by one driving pass rather than one each.</para>
+    ///
+    /// <para>When rounds stay idle and the condition still does not hold, the operation waits for
+    /// simulated time. Then, if nobody else is stepping, this steps the cluster, for the reason
+    /// <see cref="AwaitWhileSteppingAsync"/> gives.</para>
     /// </summary>
     private async Task DriveUntilAsync(Func<bool> condition, CancellationToken cancellationToken)
     {
         if (!Options.DrivenScheduling || condition())
             return;
 
+        int idleRounds = 0;
+        int steps = 0;
+
         for (int round = 0; round < MaxDriveRounds && !condition(); round++)
-            await PumpRoundAsync(deliverMessages: true, cancellationToken).ConfigureAwait(false);
+        {
+            bool idle = await PumpRoundAsync(deliverMessages: true, cancellationToken).ConfigureAwait(false);
+
+            if (condition())
+                break;
+
+            if (!idle)
+            {
+                idleRounds = 0;
+                continue;
+            }
+
+            if (++idleRounds < StallIdleRounds || Volatile.Read(ref activeSteppers) > 0)
+            {
+                // An idle round returns at once. The wait gives a continuation that is still queued
+                // on the thread pool its turn before the round counts as a stall.
+                await Task.Delay(1, cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
+            if (++steps > MaxStallSteps)
+                throw StuckOnTime();
+
+            idleRounds = 0;
+            await StepForStallAsync(cancellationToken).ConfigureAwait(false);
+        }
 
         if (!condition())
         {
@@ -705,15 +868,26 @@ public sealed class SimulationCluster : IAsyncDisposable
         long advanceMilliseconds,
         CancellationToken cancellationToken)
     {
-        for (int step = 0; step < stepCount; step++)
+        // The whole loop counts as stepping, the check between two steps included, so a stalled
+        // client call does not add steps of its own in the middle of this run.
+        Interlocked.Increment(ref activeSteppers);
+
+        try
         {
-            await StepAsync(advanceMilliseconds, cancellationToken).ConfigureAwait(false);
+            for (int step = 0; step < stepCount; step++)
+            {
+                await StepAsync(advanceMilliseconds, cancellationToken).ConfigureAwait(false);
 
-            if (await until().ConfigureAwait(false))
-                return true;
+                if (await until().ConfigureAwait(false))
+                    return true;
+            }
+
+            return false;
         }
-
-        return false;
+        finally
+        {
+            Interlocked.Decrement(ref activeSteppers);
+        }
     }
 
     /// <summary>
@@ -868,8 +1042,9 @@ public sealed class SimulationCluster : IAsyncDisposable
         // The cluster is torn down outright, never by graceful leave. A graceful leave commits a
         // roster change, and a roster change needs a leader of the system partition. Nobody advances
         // simulated time during teardown, so when the leaving node was that leader no successor is
-        // ever elected, and every later leave burns its full timeout: ten real seconds each, on a
-        // cluster nobody is going to use again. This used to apply only to a cluster that ended
+        // ever elected, and every later leave waits on a quorum that never forms. That wait cost ten
+        // real seconds each when the quorum wait measured real time; it now measures simulated time,
+        // and with nobody stepping it would never end. This used to apply only to a cluster that ended
         // unhealthy. Measured on 2026-09-23, healthy clusters paid it too: 8 of 22 three-node read
         // runs spent 10 or 20 seconds here against under a second for the run itself, and a
         // five-node family paid it on almost every seed. Graceful leave has its own tests.

@@ -28,7 +28,11 @@ namespace Kommander;
 /// </summary>
 internal sealed class ReplicationGateway
 {
-    /// <summary>Backoff between attempts while a partition already has a proposal in flight.</summary>
+    /// <summary>
+    /// Backoff between attempts while a partition already has a proposal in flight. Measured on
+    /// <see cref="RaftConfiguration.TickSource"/>, so under a simulation a retry waits for simulated
+    /// time and a run does not depend on how fast the machine spins the retry loop.
+    /// </summary>
     private static readonly TimeSpan ProposalRetryDelay = TimeSpan.FromMilliseconds(10);
 
     /// <summary>
@@ -102,7 +106,7 @@ internal sealed class ReplicationGateway
             admission = await systemPartition.ProposeAsync(type, data, autoCommit).ConfigureAwait(false);
 
             if (admission.Status == RaftOperationStatus.ActiveProposal)
-                await Task.Delay(ProposalRetryDelay, cancellationToken).ConfigureAwait(false);
+                await configuration.TickSource.DelayAsync(ProposalRetryDelay, cancellationToken).ConfigureAwait(false);
 
         } while (admission.Status == RaftOperationStatus.ActiveProposal);
 
@@ -147,7 +151,7 @@ internal sealed class ReplicationGateway
             admission = await partition.ProposeAsync(type, data, autoCommit, expectedGeneration, expectedTerm).ConfigureAwait(false);
 
             if (admission.Status == RaftOperationStatus.ActiveProposal)
-                await Task.Delay(ProposalRetryDelay, cancellationToken).ConfigureAwait(false);
+                await configuration.TickSource.DelayAsync(ProposalRetryDelay, cancellationToken).ConfigureAwait(false);
 
         } while (admission.Status == RaftOperationStatus.ActiveProposal);
 
@@ -232,7 +236,7 @@ internal sealed class ReplicationGateway
                 admission = await partition.ProposeAsync(type, logs, autoCommit, expectedGeneration, expectedTerm).ConfigureAwait(false);
 
             if (admission.Status == RaftOperationStatus.ActiveProposal)
-                await Task.Delay(ProposalRetryDelay, cancellationToken).ConfigureAwait(false);
+                await configuration.TickSource.DelayAsync(ProposalRetryDelay, cancellationToken).ConfigureAwait(false);
 
         } while (admission.Status == RaftOperationStatus.ActiveProposal);
 
@@ -552,7 +556,7 @@ internal sealed class ReplicationGateway
             (success, status, ticketId) = await partition.ReplicateCheckpoint().ConfigureAwait(false);
 
             if (status == RaftOperationStatus.ActiveProposal)
-                await Task.Delay(ProposalRetryDelay, cancellationToken).ConfigureAwait(false);
+                await configuration.TickSource.DelayAsync(ProposalRetryDelay, cancellationToken).ConfigureAwait(false);
 
         } while (status == RaftOperationStatus.ActiveProposal);
 
@@ -571,8 +575,9 @@ internal sealed class ReplicationGateway
     /// executor involvement as the state machine fires <see cref="RaftProposalQuorum.CompleteWaiter"/>
     /// on commit, rollback, or leader loss, and the caller resumes when the ticket is released,
     /// whatever the executor is doing then. The wait is bounded by
-    /// <see cref="RaftConfiguration.ProposalTimeout"/> (10 s by default) via
-    /// <see cref="Task.WaitAsync(TimeSpan,CancellationToken)"/>.
+    /// <see cref="RaftConfiguration.ProposalTimeout"/> (10 s by default), measured on
+    /// <see cref="RaftConfiguration.TickSource"/>: <see cref="Task.WaitAsync(TimeSpan,CancellationToken)"/>
+    /// on the process clock, simulated time under a simulation.
     /// </para>
     /// <para>
     /// Without a waiter (the checkpoint path, which has only a ticket) one executor round trip
@@ -638,8 +643,13 @@ internal sealed class ReplicationGateway
             // CancellationTokenSource allocated a CTS + registration + timer per successful
             // proposal. Caller cancellation still surfaces as OperationCanceledException;
             // the elapsed timeout surfaces as TimeoutException instead of a filtered OCE.
-            (RaftProposalTicketState ticketState, long commitIndex) = await waiterTask
-                .WaitAsync(configuration.ProposalTimeout, cancellationToken).ConfigureAwait(false);
+            //
+            // The bound is measured on the tick source. On the process clock this is the same
+            // Task.WaitAsync; under a simulation a leader without a quorum answers ProposalTimeout
+            // only after ProposalTimeout of simulated time, and never after ten real seconds of a
+            // frozen clock.
+            (RaftProposalTicketState ticketState, long commitIndex) = await configuration.TickSource
+                .WaitAsync(waiterTask, configuration.ProposalTimeout, cancellationToken).ConfigureAwait(false);
 
             // Round stages (off by default): the caller's continuation is the end of the round.
             if (roundStartTicks != 0 && ticketState == RaftProposalTicketState.Committed)

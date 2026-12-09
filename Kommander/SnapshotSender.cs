@@ -1599,8 +1599,8 @@ internal sealed class SnapshotSender
     }
 
     /// <summary>
-    /// Longest real-time wait between two watchdog checks of one transfer step. See
-    /// <see cref="AwaitStepAsync{T}"/>.
+    /// Longest real-time wait between two checks of <c>host.IsStopped</c> in a pause. See
+    /// <see cref="PauseAsync"/>.
     /// </summary>
     private static readonly TimeSpan StepWatchdogMaxPoll = TimeSpan.FromMilliseconds(50);
 
@@ -1611,37 +1611,45 @@ internal sealed class SnapshotSender
     /// step task keeps running as a detached zombie and must not share resources with the caller
     /// afterwards (see the rented-buffer handling in <see cref="StreamChunksAsync"/>).
     ///
-    /// <para><b>The timeout reads the partition's tick source, not a timer.</b> The decision is
-    /// <c>elapsed(host monotonic ticks) &gt;= timeout</c>, and a short real-time wait
-    /// (<see cref="StepWatchdogMaxPoll"/>) only schedules the next check. In production the tick
-    /// source is the process monotonic clock, so the bound is the same as a plain timer, with at
-    /// most one poll interval of extra latency on a step that really hung. Under deterministic
-    /// simulation the tick source is virtual, so the bound is measured in simulated time like every
-    /// other elapsed-time gate. A single delay timer of the full timeout measured real time instead: a
-    /// simulated cluster ran hundreds of steps inside one real second, so whether a hung step was
-    /// abandoned inside a scenario's step budget depended on the speed of the machine.</para>
+    /// <para><b>The timeout reads the partition's tick source, and so does the wait.</b> The
+    /// decision is <c>elapsed(host monotonic ticks) &gt;= timeout</c>, and the wait between two
+    /// checks is <see cref="Time.IMonotonicTickSource.DelayAsync"/> for the time that remains. In
+    /// production the tick source is the process monotonic clock, so the bound is a plain timer.
+    /// Under deterministic simulation the tick source is virtual, so the step is abandoned when the
+    /// harness moves simulated time past the deadline, and at no other moment. A timer of real time
+    /// measured the machine instead: a simulated cluster ran hundreds of steps inside one real
+    /// second, so whether a hung step was abandoned inside a scenario's step budget depended on the
+    /// speed of the machine. A real-time poll fixed the decision, but not the moment of the
+    /// check.</para>
     ///
-    /// <para>The poll never ends a step early. A late check only costs latency; the check itself
-    /// cannot fire before the tick source says the timeout has passed.</para>
+    /// <para>The wait never ends a step early. The check after it cannot fire before the tick
+    /// source says the timeout has passed, and a wait that ends early only loops.</para>
     /// </summary>
     private async Task<T> AwaitStepAsync<T>(Task<T> step, TimeSpan timeout, CancellationTokenSource transferCts, string stepName)
     {
         long startedTicks = host.GetMonotonicTimestamp();
-        TimeSpan poll = timeout < StepWatchdogMaxPoll ? timeout : StepWatchdogMaxPoll;
 
         while (!step.IsCompleted)
         {
             // A plain tick difference, not RaftMonotonic.Elapsed: that helper reads an anchor of 0 as
             // "never set" and reports an infinite age, which would end every step at once on a
             // host whose tick source starts at 0.
-            if (Stopwatch.GetElapsedTime(startedTicks, host.GetMonotonicTimestamp()) >= timeout)
+            TimeSpan elapsed = Stopwatch.GetElapsedTime(startedTicks, host.GetMonotonicTimestamp());
+
+            if (elapsed >= timeout)
             {
                 await transferCts.CancelAsync().ConfigureAwait(false);
                 throw new TimeoutException(
                     $"snapshot transfer step '{stepName}' made no progress within {timeout.TotalSeconds:0.##}s (SnapshotTransferStepTimeout / SnapshotChunkAckTimeout)");
             }
 
-            await Task.WhenAny(step, RealTimePoll(poll)).ConfigureAwait(false);
+            // The delay is cancelled when the step wins, so a virtual tick source does not keep a
+            // timer for every finished step.
+            using CancellationTokenSource waitCts = new();
+            Task remaining = host.Configuration.TickSource.DelayAsync(timeout - elapsed, waitCts.Token);
+
+            await Task.WhenAny(step, remaining).ConfigureAwait(false);
+            await waitCts.CancelAsync().ConfigureAwait(false);
         }
 
         return await step.ConfigureAwait(false);
@@ -1649,25 +1657,39 @@ internal sealed class SnapshotSender
 
     /// <summary>
     /// Waits until <paramref name="duration"/> has passed on the partition's tick source. Like
-    /// <see cref="AwaitStepAsync{T}"/>, the decision reads the tick source and the real-time wait only
-    /// schedules the next check, so under simulation the pause between two polls of a running install
-    /// is simulated time and the number of polls does not depend on the speed of the machine.
-    /// Returns early once the node is disposed: a simulated clock stops with its run, and the pause
-    /// would otherwise never end.
+    /// <see cref="AwaitStepAsync{T}"/>, the decision and the wait read the tick source, so under
+    /// simulation the pause between two polls of a running install is simulated time and ends when
+    /// the harness moves time past it.
+    /// <para>Returns early once the node is disposed: a simulated clock stops with its run, and the
+    /// pause would otherwise never end. Nothing signals the disposal, so a short real-time poll
+    /// (<see cref="RealTimePoll"/>) races the tick-source wait only to look at
+    /// <c>host.IsStopped</c>. The poll decides nothing about the pause: the loop ends on the tick
+    /// source or on the stop, never on real time.</para>
     /// </summary>
     private async Task PauseAsync(TimeSpan duration)
     {
         long startedTicks = host.GetMonotonicTimestamp();
         TimeSpan poll = duration < StepWatchdogMaxPoll ? duration : StepWatchdogMaxPoll;
 
-        while (!host.IsStopped && Stopwatch.GetElapsedTime(startedTicks, host.GetMonotonicTimestamp()) < duration)
-            await RealTimePoll(poll).ConfigureAwait(false);
+        while (!host.IsStopped)
+        {
+            TimeSpan elapsed = Stopwatch.GetElapsedTime(startedTicks, host.GetMonotonicTimestamp());
+
+            if (elapsed >= duration)
+                return;
+
+            using CancellationTokenSource waitCts = new();
+            Task remaining = host.Configuration.TickSource.DelayAsync(duration - elapsed, waitCts.Token);
+
+            await Task.WhenAny(remaining, RealTimePoll(poll)).ConfigureAwait(false);
+            await waitCts.CancelAsync().ConfigureAwait(false);
+        }
     }
 
     /// <summary>
-    /// The one real-time wait in this type: it schedules the next look at the tick source and never
-    /// decides anything itself. No cancellation token: it is at most one poll interval, and a
-    /// cancelled token would complete it at once and spin the loop that awaits it.
+    /// The one real-time wait in this type: the stop check of <see cref="PauseAsync"/>. It decides
+    /// nothing itself. No cancellation token: it is at most one poll interval, and a cancelled token
+    /// would complete it at once and spin the loop that awaits it.
     /// </summary>
     private static Task RealTimePoll(TimeSpan poll) => Task.Delay(poll);
 }

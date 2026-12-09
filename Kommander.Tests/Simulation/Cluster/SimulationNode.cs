@@ -1,8 +1,5 @@
 using Kommander.Data;
 using Kommander.Discovery;
-using Kommander.Tests.Simulation.Time;
-using Kommander.Tests.Simulation.Transport;
-using Kommander.Tests.Simulation.WAL;
 using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
@@ -76,7 +73,8 @@ public sealed class SimulationNode : IAsyncDisposable
 
     /// <summary>
     /// The <see cref="RaftConfiguration.SnapshotTransferStepTimeout"/> every simulated node uses.
-    /// See the comment where it is applied for why it is short, and why it is real time.
+    /// See the comment where it is applied for why it is short. It is measured in simulated
+    /// time.
     /// </summary>
     public static readonly TimeSpan SnapshotTransferStepTimeout = TimeSpan.FromSeconds(1);
 
@@ -241,11 +239,12 @@ public sealed class SimulationNode : IAsyncDisposable
             // Each awaited step of an outbound snapshot transfer must finish inside this bound.
             // The production default is two minutes. A simulated step is an in-memory call that
             // finishes in microseconds unless a fault holds it, so a short bound costs a healthy
-            // run nothing. A long bound would make a hung export cost two minutes of real time.
+            // run nothing. A long bound would make a hung export cost two minutes of simulated
+            // time: thousands of steps before the transfer gives up.
             //
-            // Real time, not simulated time: the library measures this bound with Task.Delay, which
-            // is outside the determinism boundary. A run that hits the bound is therefore not
-            // byte-reproducible at that point. Only a transfer fault reaches it.
+            // Simulated time: the library reads the deadline from the tick source, and its wait
+            // between two checks is the tick source's DelayAsync. So a hung step is abandoned when
+            // the harness moves the clock past the bound, and at no other moment.
             SnapshotTransferStepTimeout = SnapshotTransferStepTimeout,
         };
 

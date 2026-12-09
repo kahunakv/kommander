@@ -1,6 +1,5 @@
 using Kommander.Data;
 using Kommander.Tests.Simulation.Cluster;
-using Kommander.Tests.Simulation.WAL;
 
 namespace Kommander.Tests.Simulation.Invariants;
 

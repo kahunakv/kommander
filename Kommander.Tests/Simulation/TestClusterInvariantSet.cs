@@ -1,7 +1,6 @@
 using Kommander.Data;
 using Kommander.System;
 using Kommander.Tests.Simulation.Invariants;
-using Kommander.Tests.Simulation.WAL;
 
 namespace Kommander.Tests.Simulation;
 

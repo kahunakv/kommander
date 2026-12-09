@@ -1,4 +1,3 @@
-using Kommander.Tests.Simulation.Time;
 
 namespace Kommander.Tests.Simulation;
 

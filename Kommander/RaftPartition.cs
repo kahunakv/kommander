@@ -582,12 +582,17 @@ public sealed class RaftPartition : IDisposable
     /// Awaits a deferred-reply Ask under <see cref="DeferredReplyTimeout"/>, converting an elapsed
     /// bound into a <see cref="RaftOperationStatus.ProposalTimeout"/> response instead of throwing.
     /// Caller cancellation still surfaces as <see cref="OperationCanceledException"/>.
+    /// <para>The bound is measured on <see cref="RaftConfiguration.TickSource"/>, like every other
+    /// gate on the proposal path. Under a simulation the reply bound then expires in simulated
+    /// time, so a run that freezes the clock never sees a reply time out because the machine was
+    /// slow. In production the source is the process clock and the wait is a plain
+    /// <c>Task.WaitAsync</c>.</para>
     /// </summary>
-    private static async Task<RaftResponse> AskBounded(Task<RaftResponse> ask)
+    private async Task<RaftResponse> AskBounded(Task<RaftResponse> ask)
     {
         try
         {
-            return await ask.WaitAsync(DeferredReplyTimeout).ConfigureAwait(false);
+            return await manager.Configuration.TickSource.WaitAsync(ask, DeferredReplyTimeout).ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
@@ -1116,7 +1121,10 @@ public sealed class RaftPartition : IDisposable
                     return leader;
             }
 
-            await Task.Delay(TimeSpan.FromMilliseconds(10), cancellationToken).ConfigureAwait(false);
+            // The poll reads the tick source, like the stability and timeout checks above. Under a
+            // simulation a real-time poll would re-check a frozen clock many times and end only on
+            // the machine's speed; this one waits for the harness to move simulated time.
+            await manager.Configuration.TickSource.DelayAsync(TimeSpan.FromMilliseconds(10), cancellationToken).ConfigureAwait(false);
         }
     }
 

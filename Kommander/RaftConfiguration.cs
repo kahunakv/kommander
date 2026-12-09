@@ -223,7 +223,8 @@ public class RaftConfiguration
     /// <summary>
     /// When false, <see cref="RaftTimerService.Start"/> registers no wall-clock timers.
     /// The recurring operations still run, but only when a caller invokes the trigger methods
-    /// (<see cref="RaftTimerService.TriggerCheckLeader"/> and its siblings) itself.
+    /// (<see cref="RaftTimerService.TriggerCheckLeader"/> and its siblings) itself, through
+    /// <see cref="RaftManager.TimerService"/>.
     ///
     /// <para>Default is true, so production is unchanged. A DST run sets it to false and posts
     /// each tick from the simulation scheduler, which turns "time passed" into an explicit,

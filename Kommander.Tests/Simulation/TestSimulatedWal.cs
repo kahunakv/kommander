@@ -1,5 +1,4 @@
 using Kommander.Data;
-using Kommander.Tests.Simulation.WAL;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging.Abstractions;
 

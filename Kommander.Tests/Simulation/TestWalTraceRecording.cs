@@ -1,6 +1,5 @@
 using Kommander.Diagnostics;
 using Kommander.Tests.Simulation.Cluster;
-using Kommander.Tests.Simulation.Random;
 using Kommander.Tests.Simulation.Scenarios.Random;
 using Kommander.Tests.Simulation.Trace;
 using Microsoft.Extensions.Logging;

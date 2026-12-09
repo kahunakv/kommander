@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using Kommander.Tests.Simulation.Replay;
 
 namespace Kommander.Tests.Simulation;
 
@@ -240,7 +239,7 @@ public class TestSeededPrngAndReplay
     [Fact]
     public void SimulationRandom_RecordsEveryChoice()
     {
-        Random.SimulationRandom random = new(seed: 123);
+        SimulationRandom random = new(seed: 123);
         random.SetContext(step: 0, logicalTime: 0);
 
         int first = random.NextInt("a", 0, 10);

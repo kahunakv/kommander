@@ -90,6 +90,7 @@ public sealed class TestPlanShrinker
         List<RandomScenarioAction> plan = Padding(8);
 
         PlanShrinker shrinker = new(
+            RandomScenarioVocabulary.Instance,
             (candidate, _) => Task.FromResult(
                 new ShrinkAttempt(candidate.Count >= 8 ? Target : "invariant:something-else")),
             new ShrinkOptions { MaxCandidates = 200 });
@@ -170,6 +171,7 @@ public sealed class TestPlanShrinker
         List<RandomScenarioAction> plan = Padding(40);
 
         PlanShrinker shrinker = new(
+            RandomScenarioVocabulary.Instance,
             async (_, cancellationToken) =>
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(60), cancellationToken);
@@ -262,6 +264,7 @@ public sealed class TestPlanShrinker
         int call = 0;
 
         PlanShrinker shrinker = new(
+            RandomScenarioVocabulary.Instance,
             (candidate, _) =>
             {
                 bool cause = candidate.Any(action => action.Kind == RandomScenarioActionKind.PauseNode);
@@ -322,7 +325,7 @@ public sealed class TestPlanShrinker
     [Trait("Category", "DSTSmoke")]
     public async Task AShrink_RefusesAPassingSignature()
     {
-        PlanShrinker shrinker = new((_, _) => Task.FromResult(new ShrinkAttempt(FailureSignature.None)));
+        PlanShrinker shrinker = new(RandomScenarioVocabulary.Instance, (_, _) => Task.FromResult(new ShrinkAttempt(FailureSignature.None)));
 
         await Assert.ThrowsAsync<ArgumentException>(() => shrinker.ShrinkAsync(
             Padding(3), FailureSignature.None, TestContext.Current.CancellationToken));
@@ -336,6 +339,7 @@ public sealed class TestPlanShrinker
         ShrinkOptions options)
     {
         PlanShrinker shrinker = new(
+            RandomScenarioVocabulary.Instance,
             (candidate, _) => Task.FromResult(
                 new ShrinkAttempt(fails(candidate) ? Target : FailureSignature.None)),
             options);

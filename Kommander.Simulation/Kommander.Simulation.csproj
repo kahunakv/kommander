@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The deterministic simulation primitives, packaged so a consumer can run deterministic
+    simulation over its own nodes that each contain a real RaftManager: the virtual tick source,
+    the simulated transport and write-ahead log, the seeded random source, the replay log, the plan
+    format with its shrinker, and the client-history and cluster invariant checks.
+
+    The assembly sees only the public API of Kommander, on purpose. It has no InternalsVisibleTo
+    from Kommander, so whatever it does, a consumer can do too.
+  -->
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFrameworks>net8.0;net10.0;net11.0</TargetFrameworks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>true</IsPackable>
+    <PackageId>Kommander.Simulation</PackageId>
+    <Version>1.16.3</Version>
+    <Description>Deterministic simulation testing primitives for Kommander: virtual time, a simulated transport and write-ahead log, seeded randomness, replayable plans and a plan shrinker</Description>
+    <Authors>Andres Gutierrez</Authors>
+    <Company>Andres Gutierrez</Company>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/kahunakv/kommander</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/kahunakv/kommander</RepositoryUrl>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>raft;consensus;deterministic simulation;testing;dst</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="README.md">
+      <Pack>True</Pack>
+      <PackagePath>\</PackagePath>
+    </None>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Kommander\Kommander.csproj" />
+  </ItemGroup>
+
+  <!-- The other direction only: the tests of this repository reach a few helpers of this assembly
+       (the link-traffic filter, for one). This assembly still sees no internals of Kommander. -->
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>Kommander.Tests</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+
+</Project>

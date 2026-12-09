@@ -2,7 +2,6 @@ using System.Globalization;
 using System.Text;
 using Kommander.Tests.Simulation.Cluster;
 using Kommander.Tests.Simulation.Diagnostics;
-using Kommander.Tests.Simulation.Random;
 using Kommander.Tests.Simulation.Scenarios.Random;
 using Kommander.Tests.Simulation.Shrinking;
 using Microsoft.Extensions.Logging;
@@ -224,7 +223,7 @@ public sealed class TestPlanRegressions
                 new(3, RandomScenarioActionKind.UnblockLink, "localhost:8001", "localhost:8003"),
             ],
             StepsRun = 40,
-            History = new History.ClientHistory(),
+            History = new ClientHistory(),
             FinalCommitIndex = 3,
             InvariantChecks = 40,
         };
@@ -448,6 +447,7 @@ public sealed class TestPlanRegressions
         string name = Path.GetFileNameWithoutExtension(plan.Name);
 
         PlanShrinker shrinker = new(
+            RandomScenarioVocabulary.Instance,
             new ClusterPlanOracle(plan.Seed, plan.Options, logger).AsOracle(),
             new ShrinkOptions
             {
@@ -623,6 +623,7 @@ public sealed class TestPlanRegressions
             Original = plan.Actions,
             Shrunk = reduced,
             Signature = "in-progress",
+            Vocabulary = RandomScenarioVocabulary.Instance,
             CandidatesRun = 0,
             RemovalsAccepted = 0,
             ParametersReduced = 0,

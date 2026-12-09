@@ -1,7 +1,6 @@
 using Kommander.Data;
 using Kommander.Tests.Simulation.Cluster;
 using Kommander.Tests.Simulation.Invariants;
-using Kommander.Tests.Simulation.WAL;
 using Microsoft.Extensions.Logging;
 
 namespace Kommander.Tests.Simulation;

@@ -29,7 +29,7 @@ namespace Kommander;
 /// It coordinates cluster nodes, handles log replication, voting processes, and partition management
 /// associated with a Raft-based architecture.
 /// </summary>
-public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTimerHost, IDisposable
+public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTimerHost, Scheduling.IRaftSchedulingDriver, IDisposable
 {
     /// <summary>
     /// Test-only seam. When non-null, replaces the per-attempt partition call inside the
@@ -269,10 +269,18 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
     internal RaftSystemCoordinator SystemCoordinator => systemCoordinator;
 
     /// <summary>
-    /// Exposes the timer service for tests that drive gossip or balancer passes
-    /// without waiting for wall-clock timer ticks.
+    /// The node's recurring work: the check-leader tick, the membership refresh, gossip, and the
+    /// balancer and placement passes.
+    ///
+    /// <para>Public for a driver of a node built with
+    /// <see cref="RaftConfiguration.EnableInternalTimers"/> = false. Such a node registers no
+    /// wall-clock timers, so nothing runs the recurring work unless a caller invokes the trigger
+    /// methods, such as <see cref="RaftTimerService.TriggerCheckLeader"/>. A deterministic
+    /// simulation calls them from its own schedule, which turns "time passed" into an explicit
+    /// event. Do not call <see cref="RaftTimerService.Start"/> or <see cref="RaftTimerService.Stop"/>:
+    /// the manager owns the service's life.</para>
     /// </summary>
-    internal RaftTimerService TimerService => timerService;
+    public RaftTimerService TimerService => timerService;
 
     /// <summary>
     /// Whether the node is fully initialized or not
@@ -310,20 +318,22 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
     public IRaftWalScheduler WalScheduler => walScheduler;
 
     /// <summary>
-    /// Runs one round of this node's scheduling work on the calling thread and returns how many
-    /// units of work ran. Zero means the node is idle: no executor had queued work, no
-    /// write-ahead-log batch was pending, and no outbound message was waiting.
-    ///
-    /// <para>Only meaningful when <see cref="RaftConfiguration.EnableInternalSchedulingThreads"/>
-    /// is false; with the threads running it returns 0 and does nothing, because the threads are
-    /// already doing this work.</para>
-    ///
-    /// <para><b>The order matters and is not arbitrary.</b> Executors first, so a tick that was
-    /// just posted produces its write-ahead-log writes and its outbound messages. Then the
-    /// write-ahead log, so those writes reach durability and post their completions back into the
-    /// executor queues. Then the transport, so the replies leave. A caller loops until this
-    /// returns 0, which is the node's settled state.</para>
+    /// The driver that advances this node when it owns no scheduling threads
+    /// (<see cref="RaftConfiguration.EnableInternalSchedulingThreads"/> is false). A deterministic
+    /// simulation uses it to decide when each executor, write-ahead-log batch and outbound message
+    /// makes progress. Read the rule on <see cref="Scheduling.IRaftSchedulingDriver"/> before you
+    /// drive more than one node. With the threads on, every call answers 0 and does nothing.
     /// </summary>
+    public Scheduling.IRaftSchedulingDriver SchedulingDriver => this;
+
+    bool Scheduling.IRaftSchedulingDriver.IsDriven => !configuration.EnableInternalSchedulingThreads;
+
+    ValueTask<int> Scheduling.IRaftSchedulingDriver.PumpExecutorsAsync() => PumpExecutorsAsync();
+
+    int Scheduling.IRaftSchedulingDriver.PumpWriteAheadLog() => PumpWriteAheadLog();
+
+    Task<int> Scheduling.IRaftSchedulingDriver.FlushTransportAsync() => FlushTransportAsync();
+
     /// <summary>
     /// Runs one round of this node's partition executors and returns how many drains ran.
     ///
@@ -353,6 +363,21 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
     internal int PumpWriteAheadLog() =>
         configuration.EnableInternalSchedulingThreads ? 0 : walScheduler.PumpUntilIdle();
 
+    /// <summary>
+    /// Runs one round of this node's scheduling work on the calling thread and returns how many
+    /// units of work ran. Zero means the node is idle: no executor had queued work, no
+    /// write-ahead-log batch was pending, and no outbound message was waiting.
+    ///
+    /// <para>Only meaningful when <see cref="RaftConfiguration.EnableInternalSchedulingThreads"/>
+    /// is false; with the threads running it returns 0 and does nothing, because the threads are
+    /// already doing this work.</para>
+    ///
+    /// <para><b>The order matters and is not arbitrary.</b> Executors first, so a tick that was
+    /// just posted produces its write-ahead-log writes and its outbound messages. Then the
+    /// write-ahead log, so those writes reach durability and post their completions back into the
+    /// executor queues. Then the transport, so the replies leave. A caller loops until this
+    /// returns 0, which is the node's settled state.</para>
+    /// </summary>
     internal async Task<int> PumpSchedulingAsync()
     {
         if (configuration.EnableInternalSchedulingThreads)

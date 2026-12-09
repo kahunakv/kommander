@@ -1,4 +1,3 @@
-using Kommander.Tests.Simulation.Random;
 using Kommander.Tests.Simulation.Scenarios.Random;
 
 namespace Kommander.Tests.Simulation;
@@ -54,7 +53,7 @@ public sealed class TestRandomScenarioGenerator
     /// The quorum budget holds at every point of a long plan.
     ///
     /// <para>The budget is what keeps a proposal reachable. Past it, a run stops exploring and
-    /// starts paying ten real seconds per write into a cluster that cannot commit.</para>
+    /// starts paying the quorum timeout per write into a cluster that cannot commit.</para>
     /// </summary>
     [Fact]
     public void TheQuorumBudget_IsNeverExceeded()
@@ -177,7 +176,7 @@ public sealed class TestRandomScenarioGenerator
     /// No append is drawn at a leader whose own disk is refusing writes.
     ///
     /// <para>A leader that cannot write its own entry cannot commit it, so the proposal waits out
-    /// the ten real seconds of the quorum timeout and returns a timeout. The state is worth
+    /// the quorum timeout, ten seconds of simulated time, and returns a timeout. The state is worth
     /// reaching through the fault; paying for it on every client draw is not.</para>
     /// </summary>
     [Fact]
