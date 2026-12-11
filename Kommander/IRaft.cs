@@ -1054,6 +1054,34 @@ public interface IRaft
     public RaftPartitionStorageHealth? GetPartitionStorageHealth(int partitionId) => null;
 
     /// <summary>
+    /// The leadership view of <paramref name="partitionId"/> on this node — whether this node leads
+    /// it, and how long it has been without a leader — or <see langword="null"/> when the partition
+    /// is not hosted here. Meant for the host's readiness probe: a node on the minority side of a
+    /// network split keeps answering, but its partitions cannot elect, and writes through it wait
+    /// out their timeouts. <see cref="RaftPartitionLeaderStatus.LeaderlessForLong"/> is the verdict
+    /// to put in the probe; it uses the same threshold as the election path's leaderless Warning
+    /// logs, <c>3 × <see cref="RaftConfiguration.EndElectionTimeout"/></c>.
+    /// <para><see cref="GetPartitionLeaderHint"/> does not answer this question: it is this node's
+    /// last leader belief, and on the minority side no election succeeds, so the term does not
+    /// change and the belief stays on a node that is gone.</para>
+    /// <para><b>Leaders on the minority side.</b> With <see cref="RaftConfiguration.EnableCheckQuorum"/>
+    /// on (the default) a leader that loses its majority steps down within
+    /// <see cref="RaftConfiguration.CheckQuorumWindow"/>, and the leaderless period starts at the
+    /// step-down. With check-quorum off, such a leader keeps its role and reads
+    /// <see cref="RaftPartitionLeaderStatus.IsLeader"/> = <see langword="true"/> and
+    /// <see cref="RaftPartitionLeaderStatus.LeaderlessMs"/> = 0, so this read cannot see it.</para>
+    /// <para><b>Quiesced followers.</b> A quiesced follower takes its leader as present while SWIM
+    /// reports the leader's node Alive, because the leader suppresses heartbeats by design. It
+    /// reads 0 in that state, and its period starts when it leaves quiescence to challenge.</para>
+    /// <para>Computed at read time from the monotonic tick source. Cheap and safe from any thread;
+    /// it does not wait for the partition executor, and it can be one transition stale.</para>
+    /// <para>A default member (answering <see langword="null"/>, "not hosted") so hosts and test
+    /// doubles that implement this interface themselves keep compiling; <see cref="RaftManager"/>
+    /// overrides it.</para>
+    /// </summary>
+    public RaftPartitionLeaderStatus? GetPartitionLeaderStatus(int partitionId) => null;
+
+    /// <summary>
     /// Returns whether the given partition is materialized on this node — i.e. whether the
     /// per-partition APIs (<see cref="AmILeader"/>, <see cref="WaitForLeader"/>,
     /// <see cref="ReplicateLogs(int,string,byte[],bool,long,CancellationToken)"/>, …) can run

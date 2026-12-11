@@ -879,8 +879,17 @@ internal sealed class RaftPartitionCoreState
     /// past that point let a leader that stepped down within its voters' cooldown re-win every
     /// term, because its own cooldown ran from its later step-down and was shorter (GA flake
     /// TestDurableButUnansweredCommit.HeldReply, 2026-09-28).
+    /// <para>Volatile-backed (like <see cref="NodeState"/>) because the leaderless read behind
+    /// <see cref="IRaft.GetPartitionLeaderStatus"/> reads it from request threads; the executor
+    /// thread stays the only writer.</para>
     /// </summary>
-    public long LastLeaderContactTicks;
+    public long LastLeaderContactTicks
+    {
+        get => Volatile.Read(ref lastLeaderContactTicksValue);
+        set => Volatile.Write(ref lastLeaderContactTicksValue, value);
+    }
+
+    private long lastLeaderContactTicksValue;
 
     /// <summary>HLC timestamp when the current candidacy began; Zero when not campaigning.</summary>
     public HLCTimestamp VotingStartedAt = HLCTimestamp.Zero;

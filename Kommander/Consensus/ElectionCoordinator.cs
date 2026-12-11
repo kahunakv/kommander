@@ -375,8 +375,36 @@ internal sealed class ElectionCoordinator
     /// (<see cref="RaftPartitionCoreState.LastLeaderContactTicks"/>, stamped only by an accepted
     /// AppendLogs or a leader adoption) or by this node's own promotion. Not derived from
     /// <c>LastHeartbeatTicks</c> alone because every failed candidacy re-stamps that.
+    /// <para>Written only on the partition executor, always through <see cref="Volatile.Write(ref long, long)"/>,
+    /// because <see cref="ReadLeaderlessMs"/> reads it from request threads for
+    /// <see cref="IRaft.GetPartitionLeaderStatus"/>.</para>
     /// </summary>
     private long leaderlessSinceTicks;
+
+    /// <summary>
+    /// The last tick at which this node was a quiesced follower: through that tick it took its
+    /// leader as present on SWIM's word, because a quiesced leader suppresses heartbeats by design.
+    /// Stamped by the quiesced-follower branch of the leader check
+    /// (<see cref="NoteQuiescedLeaderPresence"/>), including the tick on which the follower leaves
+    /// quiescence to challenge. 0 when never quiesced. Executor thread only.
+    /// <para>The leaderless anchor is the later of this and
+    /// <see cref="RaftPartitionCoreState.LastHeartbeatTicks"/>. Without it, a follower that stayed
+    /// quiesced for ten minutes and then lost its leader opened a period anchored at the last
+    /// heartbeat before quiescence: it read ten minutes leaderless on the first trigger, its
+    /// leaderless logs went to Warning at once, and a readiness probe on
+    /// <see cref="IRaft.GetPartitionLeaderStatus"/> reported a majority-side node not ready for the
+    /// whole of a normal failover.</para>
+    /// </summary>
+    private long quiescedLeaderPresentTicks;
+
+    /// <summary>
+    /// Records that this node is a quiesced follower at <paramref name="nowTicks"/>, so a
+    /// leaderless period opened later does not start before this tick. Called by the leader check
+    /// on every tick of the quiesced-follower branch, before it decides whether to stay calm or to
+    /// challenge. Quiescence that ends on another path (a vote request, a wake-up append) keeps the
+    /// stamp of the last quiesced tick, which the safety sweep bounds.
+    /// </summary>
+    internal void NoteQuiescedLeaderPresence(long nowTicks) => quiescedLeaderPresentTicks = nowTicks;
 
     /// <summary>
     /// Opens or continues the leaderless episode at an election trigger and returns its length. A
@@ -386,41 +414,78 @@ internal sealed class ElectionCoordinator
     /// </summary>
     private TimeSpan TrackLeaderless(long nowTicks)
     {
-        if (leaderlessSinceTicks != 0 && coreState.LastLeaderContactTicks > leaderlessSinceTicks)
-            leaderlessSinceTicks = 0;
+        long since = leaderlessSinceTicks;
 
-        if (leaderlessSinceTicks == 0)
-            leaderlessSinceTicks = coreState.LastHeartbeatTicks != 0 ? coreState.LastHeartbeatTicks : nowTicks;
+        if (since != 0 && coreState.LastLeaderContactTicks > since)
+            since = 0;
 
-        return RaftMonotonic.Elapsed(leaderlessSinceTicks, nowTicks);
+        if (since == 0)
+        {
+            since = coreState.LastHeartbeatTicks != 0 ? coreState.LastHeartbeatTicks : nowTicks;
+
+            // A quiesced follower took its leader as present through its last quiesced tick.
+            if (quiescedLeaderPresentTicks > since)
+                since = quiescedLeaderPresentTicks;
+        }
+
+        if (since != leaderlessSinceTicks)
+            Volatile.Write(ref leaderlessSinceTicks, since);
+
+        return RaftMonotonic.Elapsed(since, nowTicks);
     }
 
     /// <summary>
-    /// True once the open leaderless episode has outlasted
-    /// <see cref="LeaderlessWarnTimeoutMultiple"/> election timeouts; <paramref name="leaderlessMs"/>
-    /// carries its length for the log line. The election paths then log at Warning what they
-    /// otherwise log at Information or Debug: the pre-vote rounds this node starts, why it does not
-    /// campaign, and why it denies a peer. Both survivors of a three-voter partition that cannot
-    /// elect are in this state, so between them the Warning log names the gate that holds.
+    /// The length past which a leaderless episode counts as long:
+    /// <see cref="LeaderlessWarnTimeoutMultiple"/> × <see cref="RaftConfiguration.EndElectionTimeout"/>.
+    /// Shared by the Warning logs and <see cref="IRaft.GetPartitionLeaderStatus"/>.
+    /// </summary>
+    internal TimeSpan LeaderlessThreshold =>
+        TimeSpan.FromMilliseconds((long)host.Configuration.EndElectionTimeout * LeaderlessWarnTimeoutMultiple);
+
+    /// <summary>
+    /// The length of the open leaderless episode at <paramref name="nowTicks"/>, in milliseconds,
+    /// with the close rules applied at read time: 0 while this node is Leader by role, while no
+    /// episode is open, and once a leader contact landed after the episode began (the next trigger
+    /// clears the anchor; this read does not wait for it).
+    /// <para>Safe from any thread: <see cref="leaderlessSinceTicks"/> and
+    /// <see cref="RaftPartitionCoreState.LastLeaderContactTicks"/> are volatile reads of values that
+    /// only the executor writes, and <see cref="RaftPartitionCoreState.NodeState"/> is volatile. The
+    /// three reads are not one snapshot, so the answer can be one transition stale. The elapsed time
+    /// is clamped at 0 because a request thread can read its clock before the executor stamps a
+    /// later anchor.</para>
+    /// </summary>
+    internal long ReadLeaderlessMs(long nowTicks)
+    {
+        if (coreState.NodeState == RaftNodeState.Leader)
+            return 0;
+
+        long since = Volatile.Read(ref leaderlessSinceTicks);
+        if (since == 0)
+            return 0;
+
+        if (coreState.LastLeaderContactTicks > since)
+            return 0;
+
+        return Math.Max(0L, (long)RaftMonotonic.Elapsed(since, nowTicks).TotalMilliseconds);
+    }
+
+    /// <summary>
+    /// True once the open leaderless episode has outlasted <see cref="LeaderlessThreshold"/>;
+    /// <paramref name="leaderlessMs"/> carries its length for the log line. The election paths then
+    /// log at Warning what they otherwise log at Information or Debug: the pre-vote rounds this node
+    /// starts, why it does not campaign, and why it denies a peer. Both survivors of a three-voter
+    /// partition that cannot elect are in this state, so between them the Warning log names the
+    /// gate that holds. Uses the same rules as <see cref="ReadLeaderlessMs"/>, so the logs and
+    /// <see cref="IRaft.GetPartitionLeaderStatus"/> agree.
     /// </summary>
     private bool LeaderlessForLong(long nowTicks, out long leaderlessMs)
     {
-        leaderlessMs = 0;
-
-        if (leaderlessSinceTicks == 0 || coreState.NodeState == RaftNodeState.Leader)
-            return false;
-
-        if (coreState.LastLeaderContactTicks > leaderlessSinceTicks)
-            return false;
-
-        TimeSpan leaderless = RaftMonotonic.Elapsed(leaderlessSinceTicks, nowTicks);
-        leaderlessMs = (long)leaderless.TotalMilliseconds;
-
-        return leaderless > TimeSpan.FromMilliseconds((long)host.Configuration.EndElectionTimeout * LeaderlessWarnTimeoutMultiple);
+        leaderlessMs = ReadLeaderlessMs(nowTicks);
+        return leaderlessMs > (long)LeaderlessThreshold.TotalMilliseconds;
     }
 
     /// <summary>Closes the leaderless episode: this node took office.</summary>
-    private void NoteLeaderEstablished() => leaderlessSinceTicks = 0;
+    private void NoteLeaderEstablished() => Volatile.Write(ref leaderlessSinceTicks, 0);
 
     /// <summary>
     /// True while this node's own oldest pending WAL write is older than
@@ -816,6 +881,14 @@ internal sealed class ElectionCoordinator
     /// </summary>
     public async Task StartPreVoteAsync(HLCTimestamp currentTime)
     {
+        long nowTicks = host.GetMonotonicTimestamp();
+
+        // Ahead of the voter check: a learner replica cannot campaign, but its partition is just as
+        // leaderless, and IRaft.GetPartitionLeaderStatus reports every hosted partition. Opening
+        // the period has no other effect: the Warning logs below stay voter-only, and candidates
+        // do not solicit learners (RequestVotesAsync), so the vote-path logs do not change either.
+        TrackLeaderless(nowTicks);
+
         // Mirrors StartElectionAsync: roster role plus per-partition voter check — a node that
         // is not a Voter replica of this range must not campaign for it.
         if (host.LocalRole != ClusterMemberRole.Voter || !host.IsVoter(host.LocalEndpoint))
@@ -825,8 +898,6 @@ internal sealed class ElectionCoordinator
             return;
         }
 
-        long nowTicks = host.GetMonotonicTimestamp();
-        TrackLeaderless(nowTicks);
         bool leaderlessWarn = LeaderlessForLong(nowTicks, out long leaderlessMs);
 
         // Storage quarantine (see StartElectionAsync): a pre-vote probes for a term this node must

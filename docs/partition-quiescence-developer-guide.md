@@ -221,6 +221,14 @@ Quiescence must not delay recovery. The follower un-quiesces on `Suspect`, which
    new leader elected; partition resumes (un-quiesced)
 ```
 
+A quiesced follower's last heartbeat can be minutes old. The leaderless period that
+`IRaft.GetPartitionLeaderStatus` reports (and that the election Warning logs use) therefore starts no earlier
+than the follower's last quiesced tick, not at that heartbeat. Each tick of the quiesced-follower branch stamps
+it (`ElectionCoordinator.NoteQuiescedLeaderPresence`), and this includes the tick on which the follower leaves
+quiescence to challenge. If the period started at the old heartbeat, a majority-side follower would read
+leaderless for minutes as soon as its leader died. A readiness probe would then mark a healthy node not ready
+for the whole failover.
+
 > **Limitation:** if the leader's node still answers SWIM pings but stops driving one specific partition (for
 > example, that partition's executor wedges), quiesced followers do not elect a new leader for it.
 
@@ -331,6 +339,7 @@ lower `PingInterval` detects a dead leader sooner and sends more SWIM probes.
 | Unit | `Kommander.Tests/Scheduling/TestQuiescedFollower.cs` | Calm while the leader is `Alive`; pre-vote on `Suspect`/`Dead`; an append clears the flag |
 | Unit | `Kommander.Tests/Scheduling/TestLeaderlessNotice.cs` | A held candidacy sends the notice, once per election timeout; a notice or a vote request from the remembered leader ends quiescence; a late quiesce marker is refused; a quiesced leader wakes |
 | Integration | `Kommander.Tests/TestEvictionRejoin.cs` | A quiesced leader restarts with a held candidacy and a survivor takes the leadership |
+| Integration | `Kommander.Tests/TestPartitionLeaderStatus.cs` | A quiesced follower with a live leader reads 0 leaderless; when its leader dies, the period starts at the end of quiescence |
 | Config | `Kommander.Tests/TestRaftConfigurationValidation.cs` | Both startup rules, and that they are skipped when quiescence is off |
 | Integration | `Kommander.Tests/TestQuiescence.cs` | See below |
 

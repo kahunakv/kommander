@@ -925,6 +925,11 @@ public sealed class RaftPartitionStateMachine
             // Gate elections on SWIM node state instead — Suspect or Dead triggers failover.
             case RaftNodeState.Follower when coreState.Quiesced && host.Configuration.EnableQuiescence:
             {
+                // Through this tick the follower takes its leader as present on SWIM's word: a
+                // leaderless period opened later (below, or on a later path) starts no earlier.
+                // The last heartbeat can be minutes old here, by design of quiescence.
+                election.NoteQuiescedLeaderPresence(nowTicks);
+
                 string expectedLeaderNode = election.GetExpectedLeader(coreState.CurrentTerm);
 
                 // Quiescence is a statement about one leadership: the leader that sent the marker,
@@ -2947,6 +2952,28 @@ public sealed class RaftPartitionStateMachine
                 "the application's durable floor is below the WAL compaction floor; consumer applies are held and the leader is asked for a snapshot");
 
         return RaftPartitionStorageHealth.Healthy;
+    }
+
+    /// <summary>
+    /// This partition's leadership view for <see cref="IRaft.GetPartitionLeaderStatus"/>. Safe from
+    /// any thread and computed at read time: the leaderless period comes from
+    /// <see cref="ElectionCoordinator.ReadLeaderlessMs"/> (volatile fields that only the executor
+    /// writes), and the leader test reads the volatile node state and the published leader. The
+    /// answer can be one transition stale, never torn.
+    /// </summary>
+    internal RaftPartitionLeaderStatus GetLeaderStatus()
+    {
+        long nowTicks = host.GetMonotonicTimestamp();
+
+        // Published leadership, as AmILeader answers it: a winner whose promotion barrier has not
+        // committed is Leader by role but does not serve yet.
+        bool isLeader = coreState.NodeState == RaftNodeState.Leader
+                        && string.Equals(host.Leader, host.LocalEndpoint, StringComparison.Ordinal);
+
+        return new RaftPartitionLeaderStatus(
+            isLeader,
+            election.ReadLeaderlessMs(nowTicks),
+            (long)election.LeaderlessThreshold.TotalMilliseconds);
     }
 
     // ── re-seed: follower side ─────────────────────────────────────────────────────────────────

@@ -1304,6 +1304,13 @@ public sealed class RaftPartition : IDisposable
         return stateMachine.GetStorageHealth();
     }
 
+    /// <summary>
+    /// This partition's leadership view — see <see cref="IRaft.GetPartitionLeaderStatus"/>. Safe from
+    /// any thread. A partition whose restore is still running or failed has opened no leaderless
+    /// period and reads 0; <see cref="GetStorageHealth"/> reports those states.
+    /// </summary>
+    public RaftPartitionLeaderStatus GetLeaderStatus() => stateMachine.GetLeaderStatus();
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)

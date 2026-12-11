@@ -2451,6 +2451,10 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
         TryGetPartition(partitionId, out RaftPartition? partition) ? partition!.GetStorageHealth() : null;
 
     /// <inheritdoc/>
+    public RaftPartitionLeaderStatus? GetPartitionLeaderStatus(int partitionId) =>
+        TryGetPartition(partitionId, out RaftPartition? partition) ? partition!.GetLeaderStatus() : null;
+
+    /// <inheritdoc/>
     public double GetPartitionLogOpsPerSecond(int partitionId) =>
         loadReportService.GetPartitionLogOpsPerSecond(partitionId);
 

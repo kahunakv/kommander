@@ -217,6 +217,39 @@ A follower starts an election when it does not hear from a leader within a rando
   its own log. This guarantees that a new leader already has all committed entries.
 - **PreVote** stops a flapping node from disrupting a healthy leader.
 
+#### Reading how long a partition has had no leader
+
+A node on the minority side of a network split keeps answering requests, but its partitions cannot elect a
+leader. Writes through that node wait until they time out. `IRaft.GetPartitionLeaderStatus(partitionId)` lets a
+host put this state in its readiness probe. It returns `null` for a partition that the node does not host.
+Otherwise it returns a `RaftPartitionLeaderStatus`:
+
+| Member | Meaning |
+|---|---|
+| `IsLeader` | This node leads the partition and published its leadership (the same answer as `AmILeaderQuick`). |
+| `LeaderlessMs` | The length of the open leaderless period. 0 while this node leads or is in contact with a leader. |
+| `LeaderlessThresholdMs` | `3 × EndElectionTimeout`. A normal failover ends well before this. |
+| `LeaderlessForLong` | `LeaderlessMs` is past the threshold. Report the node not ready for this partition. |
+
+The election path measures the same period, and it raises its election log lines to Warning at the same
+threshold ("No leader for ...ms"). These rules apply:
+
+- The first election trigger after the leader goes silent opens the period. The period starts at the last
+  leader contact, so a trigger that comes one election timeout later still reads the full length.
+- A leader contact or this node's own promotion closes the period.
+- A leader that loses its majority steps down within `CheckQuorumWindow` when `EnableCheckQuorum` is on (the
+  default). Its period starts at the step-down. With check-quorum off, that leader reads `IsLeader = true` and
+  `LeaderlessMs = 0`, and this read cannot show the problem.
+- A quiesced follower takes its leader as present while SWIM reports the leader's node `Alive`, and it reads 0.
+  Its period starts when it leaves quiescence, not at its last heartbeat, which can be minutes old.
+- A learner replica never campaigns, but it reports its partition leaderless in the same way.
+
+Do not use `GetPartitionLeaderHint` for this check. It returns this node's last leader belief. On the minority
+side no election succeeds, so the term does not change and the belief stays on a node that is gone.
+
+The read is computed when it is called, from the monotonic tick source. It is safe from any thread, it does not
+wait for the partition executor, and it can be one state transition late.
+
 ### Flow 3 — Writing data (the propose → replicate → commit path)
 
 ```
