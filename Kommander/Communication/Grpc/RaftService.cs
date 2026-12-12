@@ -878,6 +878,7 @@ public sealed class RaftService : Rafter.RafterBase
             Forced = request.Forced,
             InstallPolling = request.InstallPolling,
             StatusQuery = request.StatusQuery,
+            Time = new(request.TimeNode, request.TimePhysical, request.TimeCounter),
         };
 
         Data.SnapshotResponse result = await manager.ReceiveInstallSnapshot(

@@ -1,5 +1,6 @@
 
 using Kommander.Data;
+using Kommander.Time;
 
 namespace Kommander.WAL;
 
@@ -85,6 +86,33 @@ public interface IWAL : IDisposable
     {
         List<RaftLog> entries = ReadLogsRange(partitionId, logIndex, 1);
         return entries.Count > 0 && entries[0].Id == logIndex ? entries[0].Term : -1;
+    }
+
+    /// <summary>
+    /// Returns the <see cref="RaftLog.Term"/> and the <see cref="RaftLog.Time"/> of the single entry whose
+    /// id equals <paramref name="logIndex"/>, or <c>(-1, HLCTimestamp.Zero)</c> if no entry with that exact
+    /// id exists. Same lookup and the same "absent" semantics as <see cref="GetTermAt"/>, plus the HLC
+    /// timestamp the entry was stamped with.
+    /// <para>
+    /// <b>Why restore needs the time.</b> A restore read narrowed by the application-durability floor
+    /// starts ABOVE the floor entry, so the floor entry and everything below it are not read. Committed
+    /// entry timestamps rise with the log index, so the floor entry carries the largest timestamp of the
+    /// prefix the read skips. Its time is therefore the clock floor for that prefix. Without it, the
+    /// restore could only merge the persisted HLC floor, which the write path keeps up to 10 s AHEAD of
+    /// the newest entry, and every restart moved the node clock (and, through Raft messages, the whole
+    /// cluster) up to 10 s ahead of real time. A clock that runs ahead ends HLC-measured application
+    /// leases early.
+    /// </para>
+    /// <para>The default implementation delegates to <see cref="ReadLogsRange"/> (limit 1), like
+    /// <see cref="GetTermAt"/>, so non-durable adapters and test fakes need no override; the durable
+    /// backends override it with a point lookup that does not read the payload.</para>
+    /// </summary>
+    public (long Term, HLCTimestamp Time) GetTermAndTimeAt(int partitionId, long logIndex)
+    {
+        List<RaftLog> entries = ReadLogsRange(partitionId, logIndex, 1);
+        return entries.Count > 0 && entries[0].Id == logIndex
+            ? (entries[0].Term, entries[0].Time)
+            : (-1, HLCTimestamp.Zero);
     }
 
     /// <summary>

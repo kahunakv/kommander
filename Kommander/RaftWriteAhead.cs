@@ -87,6 +87,12 @@ public sealed class RaftWriteAhead
 
     private long restoreSoftFloorTerm;
 
+    // The HLC timestamp of the entry at restoreSoftFloorIndex, read with its term. The narrowed read
+    // starts above the floor entry, so without this value the restore would not see the newest
+    // timestamp of the prefix the read skips (committed entry timestamps rise with the log index, so
+    // the floor entry carries it). CompleteRestoreAsync counts it in the restored maximum.
+    private HLCTimestamp restoreSoftFloorTime = HLCTimestamp.Zero;
+
     /// <summary>
     /// The backend's compaction floor as read in restore Phase 1 (0 when nothing was compacted or the
     /// backend does not record it). Ids below it were compacted under a durable checkpoint, so the
@@ -155,11 +161,16 @@ public sealed class RaftWriteAhead
     // Cached copy of the persisted per-partition HLC floor (see IWAL.PersistHlcFloor). The write
     // paths keep the persisted bound HlcFloorSlackMs AHEAD of the maximum entry timestamp they
     // observe, so persistence costs one metadata write per slack window rather than one per entry.
-    // On restore the bound (plus the maximum timestamp actually read back) is merged into the node
-    // clock before anything can mint new timestamps — without this, a node restarted after a clock
-    // correction minted timestamps BELOW entries it had just restored (reproduced on all three
-    // backends in the 2026-09-09 HLC drift review), and downstream consumers ordering by HLC then
-    // rejected newer mutations. Touched only on the partition's serialized executor path.
+    // On restore the node clock is floored before anything can mint new timestamps — without this,
+    // a node restarted after a clock correction minted timestamps BELOW entries it had just restored
+    // (reproduced on all three backends in the 2026-09-09 HLC drift review), and downstream
+    // consumers ordering by HLC then rejected newer mutations. The restore merges the exact maximum
+    // timestamp it read back, not this padded bound: the bound runs up to HlcFloorSlackMs ahead of
+    // real time, and merging it moved the node clock (and through Raft messages every node's clock)
+    // that far ahead on each restart, which ended HLC-measured application leases early (Kahuna DST
+    // lock-mutual-exclusion). The bound is merged only as a logged fallback, when the read lacks the
+    // observation that wrote it (see CompleteRestoreAsync). Touched only on the partition's
+    // serialized executor path.
     private long persistedHlcFloorL;
 
     private const long HlcFloorSlackMs = 10_000;
@@ -211,6 +222,54 @@ public sealed class RaftWriteAhead
     {
         if (target > 0 && persistedHlcFloorL >= target)
             persistedHlcFloorL = target - HlcFloorSlackMs;
+    }
+
+    /// <summary>
+    /// Floors the node clock at restore from <paramref name="restoredMax"/>, the newest timestamp the
+    /// restore read returned (the soft-floor entry included), and from the cached persisted bound
+    /// <see cref="persistedHlcFloorL"/> (<c>F</c>). Called on the executor before replay and before
+    /// the partition serves.
+    /// <para>
+    /// <b>Why the exact maximum and not <c>F</c>.</b> <c>F</c> was written as <c>o + HlcFloorSlackMs</c>
+    /// by an observed entry timestamp <c>o</c>, and every later observation stayed below <c>F</c>. So
+    /// <c>F</c> runs up to 10 s ahead of the newest entry, and of real time. The clock is shared by
+    /// every partition of the node and every Raft message carries it, so merging <c>F</c> moved the whole
+    /// cluster up to 10 s ahead on each restart, and application leases measured on the HLC ended that
+    /// much early (Kahuna DST: a second lock owner while the first lease was still valid in real time).
+    /// </para>
+    /// <para>
+    /// <b>Why <c>R &gt;= o</c> is enough.</b> The restore read holds the newest durable entry of the log:
+    /// compaction keeps the checkpoint row and everything above it, and a narrowed read adds the
+    /// soft-floor entry's time. Committed entry timestamps rise with the log index (each leader's clock
+    /// covers the entries it holds when it stamps a new one: appends and backfill merge the sender's
+    /// clock before they write, and a snapshot install merges the sender's clock too). So <c>R</c> is the
+    /// newest timestamp of every entry the node holds, and <c>R &gt;= o</c> shows the read did not lose the
+    /// entry that wrote <c>F</c>.
+    /// </para>
+    /// <para>
+    /// <b>Fallback.</b> <c>R &lt; o</c> means the observation that wrote <c>F</c> is not in the read: an
+    /// empty log, a log that holds only a snapshot boundary row (written with a zero timestamp), or a
+    /// tail that was truncated or lost. Then <c>F</c> is the only bound that covers what the node held,
+    /// so it is merged as before, at the cost of the 10 s jump, with a warning and a metric. The cache
+    /// keeps <c>F</c> either way, so the write path writes no new bound until an observation reaches it.
+    /// </para>
+    /// </summary>
+    private void MergeRestoredHlcFloor(HLCTimestamp restoredMax)
+    {
+        long floorL = persistedHlcFloorL;
+        long floorObservationL = floorL - HlcFloorSlackMs;
+
+        if (floorL > 0 && restoredMax.L < floorObservationL)
+        {
+            manager.Logger.LogWarnRestoreHlcFloorFallback(
+                manager.LocalEndpoint, partition.PartitionId, restoredMax.L, floorL, HlcFloorSlackMs);
+            KommanderMetrics.RecordRestoreHlcFloorFallback(partition.PartitionId);
+            manager.HybridLogicalClock.ReceiveEvent(manager.LocalNodeId, new HLClockMessage(floorL, 0u));
+            return;
+        }
+
+        if (restoredMax.L > 0)
+            manager.HybridLogicalClock.ReceiveEvent(manager.LocalNodeId, new HLClockMessage(restoredMax.L, restoredMax.C));
     }
 
     // ── Contiguous-presence frontier ─────────────────────────────────────────────────────────────
@@ -540,6 +599,7 @@ public sealed class RaftWriteAhead
         long lastCheckpoint = -1;
         long replayFloor = -1;
         long softFloorTerm = -1;
+        HLCTimestamp softFloorTime = HLCTimestamp.Zero;
 
         List<RaftLog> logs = await manager.ReadScheduler.EnqueueTask(partition.PartitionId, () =>
         {
@@ -565,16 +625,19 @@ public sealed class RaftWriteAhead
             // reconstruction then proceeds from what the WAL actually holds). Any entry type
             // counts: a durably applied entry can persist as Proposed when a crash dropped its
             // commit marker (lazy markers on the single-fsync path; the asynchronous commit
-            // broadcast on a follower), yet the application floor proves it committed.
+            // broadcast on a follower), yet the application floor proves it committed. The floor
+            // entry's timestamp is read with its term: the read skips the floor entry, and its time is
+            // the newest of the skipped prefix, so the HLC restore below counts it.
             if (durablyApplied > 0
                 && durablyApplied > lastCheckpoint
                 && partition.PartitionId != RaftSystemConfig.SystemPartition)
             {
-                softFloorTerm = walAdapter.GetTermAt(partition.PartitionId, durablyApplied);
+                (softFloorTerm, softFloorTime) = walAdapter.GetTermAndTimeAt(partition.PartitionId, durablyApplied);
                 if (softFloorTerm > 0)
                     return walAdapter.ReadLogsRange(partition.PartitionId, replayFloor);
 
                 softFloorTerm = -1;
+                softFloorTime = HLCTimestamp.Zero;
             }
 
             // Historical checkpoint-anchored read (also the no-provider path above): with no
@@ -611,6 +674,7 @@ public sealed class RaftWriteAhead
         {
             restoreSoftFloorIndex = durablyApplied;
             restoreSoftFloorTerm = softFloorTerm;
+            restoreSoftFloorTime = softFloorTime;
             manager.Logger.LogInfoRestoreNarrowedBySoftFloor(
                 manager.LocalEndpoint, partition.PartitionId, durablyApplied, lastCheckpoint, logs.Count);
             KommanderMetrics.RecordRestoreNarrowedBySoftFloor(partition.PartitionId);
@@ -718,8 +782,10 @@ public sealed class RaftWriteAhead
         long certifiedCheckpointFloor = await GetLastCheckpointAsync().ConfigureAwait(false);
 
         // Maximum HLC timestamp across every restored entry (any type): Proposed entries carry
-        // emitted timestamps too, so they participate in the clock floor below.
-        HLCTimestamp maxRestoredTime = HLCTimestamp.Zero;
+        // emitted timestamps too, so they participate in the clock floor below. A narrowed read starts
+        // above the soft-floor entry, so that entry's timestamp (read with its term in Phase 1) seeds
+        // the maximum: it is the newest timestamp of the prefix the read skipped.
+        HLCTimestamp maxRestoredTime = restoreSoftFloorIndex > 0 ? restoreSoftFloorTime : HLCTimestamp.Zero;
 
         foreach (RaftLog log in logs)
         {
@@ -979,23 +1045,14 @@ public sealed class RaftWriteAhead
         }
 
         // ── Restore the HLC floor before anything can mint a timestamp ────────────────────
-        // Merge the durable high-water mark and the maximum restored entry timestamp into the node
-        // clock NOW — before the replay callbacks run and before this partition publishes service.
-        // The clock initializes from the physical clock alone, so a restart after a wall-clock
-        // correction otherwise mints timestamps that predate the entries just restored: Raft
-        // term/index ordering stays correct while HLC-ordering consumers reject newer mutations.
-        // The metadata bound covers what the read did not return (compacted history, a narrowed
-        // soft-floor read, an empty log); the scanned maximum covers a tail the bound had not yet
-        // been persisted for. ReceiveEvent is the standard monotonic merge, so concurrent live
-        // receives during restore stay safe.
+        // Merge the newest restored entry timestamp into the node clock NOW — before the replay
+        // callbacks run and before this partition publishes service. The clock initializes from the
+        // physical clock alone, so a restart after a wall-clock correction otherwise mints timestamps
+        // that predate the entries just restored: Raft term/index ordering stays correct while
+        // HLC-ordering consumers reject newer mutations. ReceiveEvent is the standard monotonic
+        // merge, so concurrent live receives during restore stay safe.
         persistedHlcFloorL = walAdapter.GetHlcFloor(partition.PartitionId);
-
-        long hlcFloorL = Math.Max(persistedHlcFloorL, maxRestoredTime.L);
-        if (hlcFloorL > 0)
-        {
-            uint hlcFloorC = hlcFloorL == maxRestoredTime.L ? maxRestoredTime.C : 0u;
-            manager.HybridLogicalClock.ReceiveEvent(manager.LocalNodeId, new HLClockMessage(hlcFloorL, hlcFloorC));
-        }
+        MergeRestoredHlcFloor(maxRestoredTime);
 
         // ── Replay the committed prefix to the application ─────────────────────────────────
         // Apply only committed data entries strictly below the reconstructed frontier. Checkpoints carry

@@ -1,5 +1,6 @@
 
 using Kommander.Data;
+using Kommander.Time;
 using Microsoft.Extensions.Logging;
 
 namespace Kommander.WAL;
@@ -143,6 +144,26 @@ public class InMemoryWAL : IWAL, IDisposable
                 return log.Term;
 
             return -1;
+        }
+        finally
+        {
+            rwLock.ExitReadLock();
+        }
+    }
+
+    /// <summary>
+    /// Exact-id lookup of an entry's term and HLC timestamp (see <see cref="IWAL.GetTermAndTimeAt"/>).
+    /// </summary>
+    public (long Term, HLCTimestamp Time) GetTermAndTimeAt(int partitionId, long logIndex)
+    {
+        rwLock.EnterReadLock();
+        try
+        {
+            if (allLogs.TryGetValue(partitionId, out SortedList<long, RaftLog>? partitionLogs)
+                && partitionLogs.TryGetValue(logIndex, out RaftLog? log))
+                return (log.Term, log.Time);
+
+            return (-1, HLCTimestamp.Zero);
         }
         finally
         {

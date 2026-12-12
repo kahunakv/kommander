@@ -291,6 +291,11 @@ message GrpcInstallSnapshotRequest {
     bool Forced = 13; // answers a re-seed request: import even over a covering checkpoint boundary
     bool InstallPolling = 14; // the sender polls for the install's outcome; absent == the terminal chunk's call is held open for it
     bool StatusQuery = 15; // not a chunk: asks for the state of the partition's install (ChunkIndex is -1)
+    // Sender's HLC when it sent this chunk; the receiver merges the terminal chunk's value on install.
+    // Absent (0) == legacy sender: nothing is merged.
+    int32 TimeNode = 16;
+    int64 TimePhysical = 17;
+    uint32 TimeCounter = 18;
 }
 
 message GrpcInstallSnapshotResponse {

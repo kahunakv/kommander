@@ -580,6 +580,8 @@ internal sealed class SnapshotReceiver
             Kind = completedSession.Kind,
             Forced = completedSession.Forced,
             Snapshot = completeBuffer,
+            // The terminal chunk's clock, the newest the sender sent (see SnapshotRequest.Time).
+            SenderTime = request.Time,
         };
 
         // The install runs as a task of its own, owned by its record: it outlives this call when the

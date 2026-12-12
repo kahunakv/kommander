@@ -3,6 +3,7 @@ using System.Text.Json;
 using Google.Protobuf;
 using Kommander.Communication;
 using Kommander.Data;
+using Kommander.Time;
 
 namespace Kommander.Tests.Scheduling;
 
@@ -288,5 +289,50 @@ public class TestSnapshotWireContract
             new GrpcInstallSnapshotRequest { SessionId = "old", PartitionId = 1, SnapshotIndex = 10, IsLast = true }.ToByteArray());
         Assert.False(grpcLegacy.InstallPolling);
         Assert.False(grpcLegacy.StatusQuery);
+    }
+
+    // ── the sender's clock: merged by the receiver on install so it covers the replaced entries ──
+
+    [Fact]
+    public void SenderTime_RoundTripsOnBothTransports()
+    {
+        HLCTimestamp time = new(3, 1_800_000_123_456, 42);
+
+        GrpcInstallSnapshotRequest grpc = GrpcInstallSnapshotRequest.Parser.ParseFrom(new GrpcInstallSnapshotRequest
+        {
+            SessionId = "s", PartitionId = 1, SnapshotIndex = 10, IsLast = true,
+            TimeNode = time.N, TimePhysical = time.L, TimeCounter = time.C,
+        }.ToByteArray());
+        Assert.Equal(time, new HLCTimestamp(grpc.TimeNode, grpc.TimePhysical, grpc.TimeCounter));
+
+        string json = JsonSerializer.Serialize(
+            new SnapshotRequest { SessionId = "s", PartitionId = 1, SnapshotIndex = 10, IsLast = true, Time = time },
+            RestJsonContext.Default.SnapshotRequest);
+        SnapshotRequest? rest = JsonSerializer.Deserialize(json, RestJsonContext.Default.SnapshotRequest);
+        Assert.NotNull(rest);
+        Assert.Equal(time, rest!.Time);
+    }
+
+    [Fact]
+    public void SenderTime_FieldNumbersAreStable()
+    {
+        Assert.Equal(16, GrpcInstallSnapshotRequest.TimeNodeFieldNumber);
+        Assert.Equal(17, GrpcInstallSnapshotRequest.TimePhysicalFieldNumber);
+        Assert.Equal(18, GrpcInstallSnapshotRequest.TimeCounterFieldNumber);
+    }
+
+    [Fact]
+    public void SenderTime_FromASenderThatPredatesTheField_IsZero()
+    {
+        // Zero is the "merge nothing" sentinel the installer checks (L > 0).
+        SnapshotRequest? legacy = JsonSerializer.Deserialize(
+            """{"sessionId":"old","partitionId":1,"snapshotIndex":10,"chunkIndex":0,"isLast":true}""",
+            RestJsonContext.Default.SnapshotRequest);
+        Assert.NotNull(legacy);
+        Assert.Equal(0, legacy!.Time.L);
+
+        GrpcInstallSnapshotRequest grpcLegacy = GrpcInstallSnapshotRequest.Parser.ParseFrom(
+            new GrpcInstallSnapshotRequest { SessionId = "old", PartitionId = 1, SnapshotIndex = 10, IsLast = true }.ToByteArray());
+        Assert.Equal(0, grpcLegacy.TimePhysical);
     }
 }

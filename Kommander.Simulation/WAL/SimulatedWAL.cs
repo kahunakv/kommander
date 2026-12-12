@@ -1,4 +1,5 @@
 using Kommander.Data;
+using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
 
@@ -919,6 +920,13 @@ public sealed class SimulatedWAL : IWAL
     {
         lock (gate)
             return inner.GetTermAt(partitionId, logIndex);
+    }
+
+    /// <inheritdoc />
+    public (long Term, HLCTimestamp Time) GetTermAndTimeAt(int partitionId, long logIndex)
+    {
+        lock (gate)
+            return inner.GetTermAndTimeAt(partitionId, logIndex);
     }
 
     /// <inheritdoc />

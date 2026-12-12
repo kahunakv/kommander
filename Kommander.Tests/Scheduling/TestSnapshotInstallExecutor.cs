@@ -89,6 +89,44 @@ public class TestSnapshotInstallExecutor
         Assert.Equal(9, wal.BoundaryTerm); // LastIncludedTerm, not the leader term (12)
     }
 
+    /// <summary>
+    /// A snapshot replaces the entries at or below its index without their timestamps. The installer
+    /// merges the accepted sender's clock, so this node's clock covers those entries: as a later
+    /// leader it then cannot stamp a new entry below an older committed one, and committed entry
+    /// timestamps keep rising with the log index, which the HLC restore relies on.
+    /// </summary>
+    [Fact]
+    public async Task Install_MergesTheSenderClock()
+    {
+        (RaftPartitionStateMachine sm, FakeHost host, CapturingFacade wal, CapturingTransfer transfer) = Build();
+        sm.SetLeaderForTesting(1);
+        HLCTimestamp senderTime = new(9, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 3_600_000, 7);
+
+        RaftResponse resp = await sm.InstallSnapshotAsync(
+            Install(snapshotIndex: 100, lastIncludedTerm: 3, leaderTerm: 3, leaderEndpoint: "L:1", senderTime: senderTime));
+
+        Assert.Equal(RaftOperationStatus.Success, resp.Status);
+        HLCTimestamp next = host.HybridLogicalClock.SendOrLocalEvent(host.LocalNodeId);
+        Assert.True(next > senderTime, $"Clock {next} does not cover the snapshot sender's clock {senderTime}");
+    }
+
+    /// <summary>
+    /// A stale sender is refused before the merge: its clock is not taken, as for a refused AppendLogs.
+    /// </summary>
+    [Fact]
+    public async Task StaleLeaderTerm_DoesNotMergeTheSenderClock()
+    {
+        (RaftPartitionStateMachine sm, FakeHost host, CapturingFacade wal, CapturingTransfer transfer) = Build();
+        sm.SetLeaderForTesting(5);
+        HLCTimestamp senderTime = new(9, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 3_600_000, 7);
+
+        RaftResponse resp = await sm.InstallSnapshotAsync(
+            Install(snapshotIndex: 100, lastIncludedTerm: 4, leaderTerm: 3, senderTime: senderTime));
+
+        Assert.Equal(RaftOperationStatus.Errored, resp.Status);
+        Assert.True(host.HybridLogicalClock.SendOrLocalEvent(host.LocalNodeId).L < senderTime.L);
+    }
+
     [Fact]
     public async Task ImportPrecedesBoundary()
     {
@@ -593,7 +631,8 @@ public class TestSnapshotInstallExecutor
     }
 
     private static SnapshotInstallRequest Install(
-        long snapshotIndex, long lastIncludedTerm, long leaderTerm, string leaderEndpoint = "L:1", bool forced = false) =>
+        long snapshotIndex, long lastIncludedTerm, long leaderTerm, string leaderEndpoint = "L:1", bool forced = false,
+        HLCTimestamp senderTime = default) =>
         new()
         {
             PartitionId = 1,
@@ -604,6 +643,7 @@ public class TestSnapshotInstallExecutor
             Kind = SnapshotKind.Range,
             Snapshot = new MemoryStream([1, 2, 3, 4]),
             Forced = forced,
+            SenderTime = senderTime,
         };
 
     private sealed class CapturingTransfer : IRaftStateMachineTransfer

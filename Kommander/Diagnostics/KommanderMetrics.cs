@@ -518,6 +518,23 @@ public static class KommanderMetrics
         WalRestoreNarrowedBySoftFloorTotal.Add(1, new KeyValuePair<string, object?>("partition_id", partitionId));
 
     /// <summary>
+    /// Restores that merged the padded HLC floor into the node clock because the restore read did not
+    /// hold the entry whose timestamp wrote that floor (an empty log, a log that holds only a snapshot
+    /// boundary, or newest entries that were truncated or lost). Each one can move the node clock up to the floor slack (10 s) ahead
+    /// of real time, and HLC-measured application leases then end early. A restore that holds its
+    /// newest entry merges that entry's exact timestamp and is not counted. If this counter rises
+    /// often, the wait-at-restore alternative of the HLC restore design becomes worth its cost.
+    /// </summary>
+    internal static readonly Counter<long> WalRestoreHlcFloorFallbackTotal =
+        Meter.CreateCounter<long>(
+            "raft.wal.restore_hlc_floor_fallback_total",
+            description: "Partition restores that merged the padded persisted HLC floor because the restore read lacked the entry that wrote it.");
+
+    /// <summary>Counts one restore that merged the padded HLC floor, tagged by partition.</summary>
+    internal static void RecordRestoreHlcFloorFallback(int partitionId) =>
+        WalRestoreHlcFloorFallbackTotal.Add(1, new KeyValuePair<string, object?>("partition_id", partitionId));
+
+    /// <summary>
     /// Entries a compaction pass retained below the checkpoint for a live, acking follower (the
     /// live-replica lag budget). A persistently large value for one partition means a follower is
     /// chronically behind but still being served by backfill instead of snapshots.

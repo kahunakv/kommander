@@ -280,6 +280,9 @@ public static partial class RaftLoggerExtensions
     [LoggerMessage(Level = LogLevel.Warning, Message = "[{Endpoint}/{Partition}] Application-durability floor {SoftFloor} is above the last checkpoint {LastCheckpoint} but the WAL holds no entry at the floor; falling back to the full checkpoint-anchored restore read (already-applied committed entries are still not redelivered)")]
     public static partial void LogWarnRestoreSoftFloorEntryMissing(this ILogger<IRaft> logger, string endpoint, int partition, long softFloor, long lastCheckpoint);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "[{Endpoint}/{Partition}] Restore HLC floor fallback: the newest restored entry timestamp {RestoredMaxL} is below the observation that wrote the persisted HLC floor {FloorL} (the log is empty, holds only a snapshot boundary, or its newest entries were truncated or lost); merging the persisted floor, so the node clock can run up to {SlackMs} ms ahead of real time until physical time catches up")]
+    public static partial void LogWarnRestoreHlcFloorFallback(this ILogger<IRaft> logger, string endpoint, int partition, long restoredMaxL, long floorL, long slackMs);
+
     [LoggerMessage(Level = LogLevel.Information, Message = "[{Endpoint}/{Partition}] Restore skipped redelivery of {SkippedCount} committed entries at or below the application-durability floor {DeliveryFloor} (durably applied by the application)")]
     public static partial void LogInfoRestoreSkippedBelowSoftFloor(this ILogger<IRaft> logger, string endpoint, int partition, long skippedCount, long deliveryFloor);
 

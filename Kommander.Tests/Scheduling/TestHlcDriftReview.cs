@@ -223,6 +223,160 @@ public class TestHlcDriftReview
         }
     }
 
+    // ── Restore merges the exact restored maximum, not the padded HLC floor ─────────────────────
+    // The write path persists the HLC floor HlcFloorSlackMs (10 s) AHEAD of the newest entry it
+    // observed. Restore used to merge that bound, so every restart moved the node clock (and, through
+    // Raft messages, every node's clock) up to 10 s ahead of real time, and HLC-measured application
+    // leases ended that much early (Kahuna DST lock-mutual-exclusion, seeds 2023/2026/2039).
+
+    private const long FloorSlackMs = 10_000;
+
+    /// <summary>
+    /// A narrowed restore read starts above the soft-floor entry. The node clock must cover that entry
+    /// (its time is read with its term), and must not jump to the padded floor F = T + 10 s.
+    /// </summary>
+    [Theory]
+    [InlineData("memory")]
+    [InlineData("sqlite")]
+    [InlineData("rocksdb")]
+    public async Task Restore_NarrowedRead_MergesTheSoftFloorEntryTime_NotThePaddedFloor(string backend)
+    {
+        CapturingHost host = new() { Nodes = [] };
+        long t = host.Physical + 500;
+
+        HLCTimestamp ticket = await RestoreAndProposeAsync(backend, host,
+            [Entry(1, new HLCTimestamp(1, t, 3))], persistedFloorL: t + FloorSlackMs, durablyApplied: 1);
+
+        Assert.True(ticket.L >= t, $"New proposal {ticket} predates the restored entry time {t}");
+        Assert.True(ticket.L < t + FloorSlackMs, $"New proposal {ticket} took the padded HLC floor {t + FloorSlackMs}");
+    }
+
+    /// <summary>
+    /// The same with a full restore read (no application floor): the read holds the newest entry, so
+    /// its time is the clock floor and the padded bound is not merged.
+    /// </summary>
+    [Theory]
+    [InlineData("memory")]
+    [InlineData("sqlite")]
+    [InlineData("rocksdb")]
+    public async Task Restore_FullRead_MergesTheNewestEntryTime_NotThePaddedFloor(string backend)
+    {
+        CapturingHost host = new() { Nodes = [] };
+        long t = host.Physical + 500;
+
+        HLCTimestamp ticket = await RestoreAndProposeAsync(backend, host,
+            [Entry(1, new HLCTimestamp(1, t, 3))], persistedFloorL: t + FloorSlackMs, durablyApplied: -1);
+
+        Assert.True(ticket.L >= t, $"New proposal {ticket} predates the restored entry time {t}");
+        Assert.True(ticket.L < t + FloorSlackMs, $"New proposal {ticket} took the padded HLC floor {t + FloorSlackMs}");
+    }
+
+    /// <summary>
+    /// A narrowed read whose soft-floor entry is an hour ahead and no persisted floor (its write failed
+    /// or never happened). The read returns no entry, so only the soft-floor entry's own time can
+    /// order a new proposal after it. Before the restore read that time, the clock stayed at the
+    /// physical time and the proposal ordered an hour below an entry the node holds.
+    /// </summary>
+    [Theory]
+    [InlineData("memory")]
+    [InlineData("sqlite")]
+    [InlineData("rocksdb")]
+    public async Task Restore_NarrowedRead_WithoutFloor_OrdersNewProposalAfterSoftFloorEntry(string backend)
+    {
+        CapturingHost host = new() { Nodes = [] };
+        HLCTimestamp durable = new(1, host.Physical + 3_600_000, 17);
+
+        HLCTimestamp ticket = await RestoreAndProposeAsync(backend, host,
+            [Entry(1, durable)], persistedFloorL: 0, durablyApplied: 1);
+
+        Assert.True(ticket > durable, $"New proposal {ticket} predates the soft-floor entry {durable}");
+    }
+
+    /// <summary>
+    /// Fallback: the floor was written by an observation (T + 5 s) the restore read does not hold — a
+    /// lost tail. The read's maximum T is below that observation, so the padded floor is the only bound
+    /// that covers what the node held, and the restore merges it as before.
+    /// </summary>
+    [Theory]
+    [InlineData("sqlite")]
+    [InlineData("rocksdb")]
+    public async Task Restore_ReadBelowTheFloorObservation_FallsBackToThePersistedFloor(string backend)
+    {
+        CapturingHost host = new() { Nodes = [] };
+        long t = host.Physical + 500;
+        long floorL = t + 5_000 + FloorSlackMs;
+
+        HLCTimestamp ticket = await RestoreAndProposeAsync(backend, host,
+            [Entry(1, new HLCTimestamp(1, t, 3))], persistedFloorL: floorL, durablyApplied: -1);
+
+        Assert.True(ticket.L >= floorL, $"New proposal {ticket} predates the persisted HLC floor {floorL}");
+    }
+
+    private static RaftLog Entry(long id, HLCTimestamp time) => new()
+    {
+        Id = id, Term = 1, Type = RaftLogType.Committed, Time = time, LogType = "review", LogData = [1]
+    };
+
+    /// <summary>
+    /// Writes <paramref name="entries"/> and the HLC floor, reopens the durable backends, restores one
+    /// partition through the production restore path (an application floor of
+    /// <paramref name="durablyApplied"/> narrows the read; -1 configures no provider), makes it leader
+    /// and returns the timestamp of a new proposal.
+    /// </summary>
+    private static async Task<HLCTimestamp> RestoreAndProposeAsync(
+        string backend, CapturingHost host, List<RaftLog> entries, long persistedFloorL, long durablyApplied)
+    {
+        string path = Path.Combine(Path.GetTempPath(), "kommander-hlc-restore-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(path);
+        IWAL CreateWal() => backend switch {
+            "sqlite" => new SqliteWAL(path, "wal", NullLogger<IRaft>.Instance),
+            "rocksdb" => new RocksDbWAL(path, "wal", NullLogger<IRaft>.Instance),
+            _ => new InMemoryWAL(NullLogger<IRaft>.Instance)
+        };
+        IWAL wal = CreateWal();
+        bool ownsWal = true;
+        try
+        {
+            Assert.Equal(RaftOperationStatus.Success, wal.Write([(1, entries)]));
+            if (persistedFloorL > 0)
+                Assert.True(wal.PersistHlcFloor(1, persistedFloorL));
+            if (backend != "memory")
+            {
+                wal.Dispose();
+                wal = CreateWal();
+            }
+
+            RaftConfiguration config = new()
+            {
+                Host = "localhost", Port = 9000, InitialPartitions = 0,
+                ApplicationDurabilityProvider = durablyApplied >= 0 ? new FixedDurabilityProvider(durablyApplied) : null,
+            };
+            using RaftManager manager = new(config,
+                new StaticDiscovery([]), wal, new InMemoryCommunication(), host.HybridLogicalClock, NullLogger<IRaft>.Instance);
+            ownsWal = false;
+            ((FairReadScheduler)manager.ReadScheduler).Start();
+            ((FairWalScheduler)manager.WalScheduler).Start();
+            using RaftPartition partition = new(manager, wal, 1, 0, 0, NullLogger<IRaft>.Instance);
+            RaftWriteAhead writeAhead = new(manager, _ => { }, partition, wal);
+            RaftPartitionStateMachine sm = new(host, new RaftWalFacadeAdapter(writeAhead), new NoopSink(), NullLogger<IRaft>.Instance);
+            await sm.CompleteRestoreAsync(await sm.StartRestoreAsync());
+            sm.SetPostToExecutor(_ => { });
+            await sm.ForceLeaderForTestingAsync(null);
+            (_, HLCTimestamp ticket) = sm.ReplicateLogs([new RaftLog { LogType = "review", LogData = [2] }], true);
+            return ticket;
+        }
+        finally
+        {
+            if (ownsWal) wal.Dispose();
+            Directory.Delete(path, true);
+        }
+    }
+
+    private sealed class FixedDurabilityProvider(long durablyApplied) : IApplicationDurabilityProvider
+    {
+        public long GetDurablyAppliedIndex(int partitionId) => durablyApplied;
+    }
+
     [Fact]
     public async Task MixedSendReceive_WithRollbackAndCounterRollover_RemainsUnique()
     {

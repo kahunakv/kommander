@@ -1538,6 +1538,9 @@ internal sealed class SnapshotSender
             LeaderTerm = leaderTerm,
             LeaderEndpoint = host.LocalEndpoint,
             LastIncludedTerm = lastIncludedTerm,
+            // Not session metadata: stamped per chunk, so the terminal chunk carries a clock taken
+            // after the export, which covers every entry the snapshot reflects.
+            Time = host.HybridLogicalClock.TrySendOrLocalEvent(host.LocalNodeId),
             ChunkIndex = chunkIndex,
             IsLast = isLast,
             Data = data,

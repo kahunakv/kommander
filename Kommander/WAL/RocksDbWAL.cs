@@ -2696,6 +2696,103 @@ public class RocksDbWAL : IWAL, IDisposable
     }
 
     /// <summary>
+    /// Point lookup of a single entry's term and HLC timestamp by exact id (see
+    /// <see cref="IWAL.GetTermAndTimeAt"/>). Same key, compaction-floor rule and corruption latch as
+    /// <see cref="GetTermAt"/>; the value is decoded in RocksDB's buffer by
+    /// <see cref="ReadTermAndTimeFromWire"/>, which skips the payload, so the lookup does not copy it.
+    /// Restore calls it once for each narrowed partition, so its cost is one point read.
+    /// </summary>
+    public (long Term, HLCTimestamp Time) GetTermAndTimeAt(int partitionId, long logIndex)
+    {
+        try
+        {
+            using EngineLease lease = AcquireEngine();
+
+            ColumnFamilyHandle columnFamilyHandle = GetColumnFamily(partitionId);
+
+            if (logIndex < GetCompactionFloor(partitionId))
+                return (-1, HLCTimestamp.Zero);
+
+            Span<byte> key = stackalloc byte[LogKeyWidth];
+            BuildLogKey(key, partitionId, logIndex);
+
+            (bool found, long term, HLCTimestamp time) = db.Get(key, TermAndTimeSpanDeserializer.Instance, cf: columnFamilyHandle);
+            return found ? (term, time) : (-1, HLCTimestamp.Zero);
+        }
+        catch (Exception ex) when (LatchIfCorruption(ex))
+        {
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Cached singleton that reads the <c>term</c> and time fields from the value span in place via
+    /// <see cref="ReadTermAndTimeFromWire"/>. The Found flag tells a missing key from a stored entry.
+    /// </summary>
+    private sealed class TermAndTimeSpanDeserializer : ISpanDeserializer<(bool Found, long Term, HLCTimestamp Time)>
+    {
+        public static readonly TermAndTimeSpanDeserializer Instance = new();
+
+        public (bool Found, long Term, HLCTimestamp Time) Deserialize(ReadOnlySpan<byte> buffer)
+        {
+            ReadTermAndTimeFromWire(buffer, out long term, out HLCTimestamp time);
+            return (true, term, time);
+        }
+    }
+
+    /// <summary>
+    /// Reads the <c>term</c> (3), <c>timeNode</c> (7), <c>timePhysical</c> (8) and <c>timeCounter</c> (9)
+    /// varint fields of a serialized <c>RaftLogMessage</c> and skips every other field, the payload
+    /// included, without allocating. Absent fields keep the proto3 default (<c>0</c>), which is the stored
+    /// value for an entry written with a zero term or a zero timestamp (a snapshot boundary row, for
+    /// example).
+    /// </summary>
+    private static void ReadTermAndTimeFromWire(ReadOnlySpan<byte> data, out long term, out HLCTimestamp time)
+    {
+        term = 0;
+        int timeNode = 0;
+        long timePhysical = 0;
+        uint timeCounter = 0;
+
+        int pos = 0;
+        while (pos < data.Length)
+        {
+            ulong tag = ReadVarint(data, ref pos);
+            int fieldNumber = (int)(tag >> 3);
+            int wireType = (int)(tag & 0x7);
+
+            if (wireType == 0)
+            {
+                ulong value = ReadVarint(data, ref pos);
+
+                switch (fieldNumber)
+                {
+                    case 3: term = (long)value; break;
+                    case 7: timeNode = (int)value; break;
+                    case 8: timePhysical = (long)value; break;
+                    case 9: timeCounter = (uint)value; break;
+                }
+
+                continue;
+            }
+
+            bool stop = false;
+            switch (wireType)
+            {
+                case 1: pos += 8; break;                                              // 64-bit
+                case 2: SkipLengthDelimited(data, ref pos); break;                    // length-delimited (skip payload)
+                case 5: pos += 4; break;                                              // 32-bit
+                default: stop = true; break;                                          // unknown wire type — keep what was read
+            }
+
+            if (stop)
+                break;
+        }
+
+        time = new(timeNode, timePhysical, timeCounter);
+    }
+
+    /// <summary>
     /// Cached singleton (allocating one per call would defeat the point) that reads only the
     /// <c>term</c> field from the value span in place via <see cref="ReadTermFromWire"/>.
     /// </summary>

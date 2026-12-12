@@ -2,6 +2,7 @@
 using System.Collections.Concurrent;
 using Kommander.Data;
 using Kommander.Logging;
+using Kommander.Time;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 
@@ -78,6 +79,7 @@ public class SqliteWAL : IWAL, IDisposable
         // Prepared read commands for the hot replication/heartbeat lookups. Each is created on
         // first use and reused thereafter; all executions serialize on <see cref="Lock"/>.
         public SqliteCommand? PreparedGetTermAt { get; set; }
+        public SqliteCommand? PreparedGetTermAndTimeAt { get; set; }
         public SqliteCommand? PreparedGetCurrentTerm { get; set; }
         public SqliteCommand? PreparedGetMaxLog { get; set; }
         public SqliteCommand? PreparedGetLastCheckpoint { get; set; }
@@ -111,6 +113,7 @@ public class SqliteWAL : IWAL, IDisposable
         {
             PreparedUpsert?.Dispose();
             PreparedGetTermAt?.Dispose();
+            PreparedGetTermAndTimeAt?.Dispose();
             PreparedGetCurrentTerm?.Dispose();
             PreparedGetMaxLog?.Dispose();
             PreparedGetLastCheckpoint?.Dispose();
@@ -568,6 +571,37 @@ public class SqliteWAL : IWAL, IDisposable
             while (reader.Read())
                 return reader.IsDBNull(0) ? 0 : reader.GetInt64(0);
             return -1;
+        }
+    }
+
+    /// <summary>
+    /// Point lookup of a single entry's term and HLC timestamp by exact id (see
+    /// <see cref="IWAL.GetTermAndTimeAt"/>). Selects only the term and the three time columns, so the
+    /// payload column is not read. Returns <c>(-1, HLCTimestamp.Zero)</c> when no row with that id
+    /// exists; a NULL column reads as 0, as in <see cref="ReadLogRow"/>.
+    /// </summary>
+    public (long Term, HLCTimestamp Time) GetTermAndTimeAt(int partitionId, long logIndex)
+    {
+        ShardDatabase shard = TryOpenShard(ShardOf(partitionId)) ?? throw DisposedException();
+        lock (shard.Lock)
+        {
+            ThrowIfDisposed();
+
+            SqliteCommand command = GetOrCreateGetTermAndTimeAt(shard);
+            command.Parameters[0].Value = partitionId;
+            command.Parameters[1].Value = logIndex;
+            using SqliteDataReader reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                long term = reader.IsDBNull(0) ? 0 : reader.GetInt64(0);
+                HLCTimestamp time = new(
+                    reader.IsDBNull(1) ? 0 : reader.GetInt32(1),
+                    reader.IsDBNull(2) ? 0 : reader.GetInt64(2),
+                    reader.IsDBNull(3) ? 0 : (uint)reader.GetInt64(3));
+                return (term, time);
+            }
+
+            return (-1, HLCTimestamp.Zero);
         }
     }
 
@@ -1491,6 +1525,12 @@ public class SqliteWAL : IWAL, IDisposable
         shard.PreparedGetTermAt ??= CreatePreparedIntParamCommand(
             shard.Connection,
             "SELECT term FROM logs WHERE partitionId = @partitionId AND id = @id LIMIT 1",
+            "@partitionId", "@id");
+
+    private static SqliteCommand GetOrCreateGetTermAndTimeAt(ShardDatabase shard) =>
+        shard.PreparedGetTermAndTimeAt ??= CreatePreparedIntParamCommand(
+            shard.Connection,
+            "SELECT term, timeNode, timePhysical, timeCounter FROM logs WHERE partitionId = @partitionId AND id = @id LIMIT 1",
             "@partitionId", "@id");
 
     private static SqliteCommand GetOrCreateGetCurrentTerm(ShardDatabase shard) =>

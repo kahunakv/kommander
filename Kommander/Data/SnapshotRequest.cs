@@ -1,3 +1,5 @@
+using Kommander.Time;
+
 
 namespace Kommander.Data;
 
@@ -81,6 +83,22 @@ public sealed class SnapshotRequest
     /// corrupts the checkpoint term and the log-match decision. Zero denotes a legacy sender.
     /// </summary>
     public long LastIncludedTerm { get; init; }
+
+    /// <summary>
+    /// The sender's HLC when it sent this chunk. The receiver merges the value from the terminal chunk
+    /// into its clock when it accepts the install (see <see cref="SnapshotInstallRequest.SenderTime"/>).
+    /// <para>
+    /// <b>Why.</b> A snapshot replaces the entries at or below <see cref="SnapshotIndex"/> without their
+    /// timestamps, so without this merge the receiver's clock need not cover them. If the receiver then
+    /// became leader, it could stamp a new entry below an older committed entry, and committed entry
+    /// timestamps would no longer rise with the log index. The HLC restore depends on that order: it
+    /// merges the timestamp of the newest entry it reads, not the padded persisted floor. The sender's
+    /// clock covers every entry the sender holds, so one merge restores the order.
+    /// </para>
+    /// <para>Varies per chunk, so it is not session metadata. <see cref="HLCTimestamp.Zero"/> from a sender
+    /// that pre-dates the field; the receiver then merges nothing.</para>
+    /// </summary>
+    public HLCTimestamp Time { get; init; }
 
     /// <summary>Endpoint of the follower that should install the snapshot.</summary>
     public string FollowerEndpoint { get; init; } = "";

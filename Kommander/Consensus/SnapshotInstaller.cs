@@ -163,7 +163,10 @@ internal sealed class SnapshotInstaller
     /// Follower-side snapshot install on the single-writer executor path (Raft "Rule 7").
     ///
     /// <para>Runs the recoverable ordering: (1) validate the leader term and, on a higher term, take the
-    /// same durable step-down as other leader RPCs; reject a stale leader without importing; (2) short-
+    /// same durable step-down as other leader RPCs; reject a stale leader without importing; merge the
+    /// accepted sender's clock (<see cref="SnapshotInstallRequest.SenderTime"/>) into the node clock (a
+    /// skipped install merges nothing: the node already holds the entries, and their appends merged
+    /// their senders' clocks); (2) short-
     /// circuit as an idempotent success when the application already applied past the index, or when a
     /// matching boundary is already installed at or below the index and every committed entry through
     /// it has been delivered to the application; (3) invoke the
@@ -363,6 +366,16 @@ internal sealed class SnapshotInstaller
                 await adoptLeaderAsync(leaderEndpoint, leaderTerm).ConfigureAwait(false);
             }
         }
+
+        // Merge the sender's clock, as every other leader RPC does (FollowerAppendHandler merges the
+        // AppendLogs time before it writes a batch). The snapshot replaces the entries at or below the
+        // index without their timestamps, so without this merge this node's clock need not cover them,
+        // and as a later leader it could stamp a new entry below an older committed one. The HLC
+        // restore relies on committed timestamps rising with the log index (see SnapshotRequest.Time).
+        // Merged before the import: the sender passed the leader fences above, so its clock is as
+        // trustworthy as its heartbeat's, and a failed import only means the sender retries.
+        if (request.SenderTime.L > 0)
+            host.HybridLogicalClock.ReceiveEvent(host.LocalNodeId, request.SenderTime);
 
         if (!await PassGateAsync(SnapshotInstallPhase.BeforeImport, request, boundaryTerm).ConfigureAwait(false))
             return new RaftResponse(RaftResponseType.None, RaftOperationStatus.Errored, -1);

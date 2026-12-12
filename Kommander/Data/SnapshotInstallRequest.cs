@@ -1,3 +1,4 @@
+using Kommander.Time;
 
 namespace Kommander.Data;
 
@@ -39,4 +40,12 @@ public sealed class SnapshotInstallRequest
 
     /// <summary>See <see cref="SnapshotRequest.Forced"/>: import even over a covering checkpoint boundary.</summary>
     public bool Forced { get; init; }
+
+    /// <summary>
+    /// The sender's HLC from the terminal chunk (<see cref="SnapshotRequest.Time"/>). The installer merges
+    /// it into the node clock once it accepts the sender as the term's leader, so the clock covers the
+    /// timestamps of the entries the snapshot replaces. <see cref="HLCTimestamp.Zero"/> from a legacy
+    /// sender: nothing is merged.
+    /// </summary>
+    public HLCTimestamp SenderTime { get; init; }
 }

@@ -1,5 +1,6 @@
 
 using Kommander.Data;
+using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -327,6 +328,60 @@ public abstract class WalConformanceTests
             wal.Write([(46, [new RaftLog { Id = 1, Term = 0, Type = RaftLogType.Committed, LogType = "t" }])]);
             Assert.Equal(0, wal.GetTermAt(46, 1));   // present with term 0
             Assert.Equal(-1, wal.GetTermAt(46, 2));  // absent
+        }
+        finally { cleanup(); }
+    }
+
+    // ──────────────────────────── GetTermAndTimeAt ──────────────────────────────
+
+    [Fact]
+    public void GetTermAndTimeAt_ExactId_ReturnsTermAndTime_WithPayloadPresent()
+    {
+        // The restore reads the soft-floor entry's time with its term; the durable backends decode it
+        // without the payload, so a large payload must not shift or hide the time fields.
+        using IWAL wal = CreateWal(out Action cleanup);
+        try
+        {
+            HLCTimestamp first = new(2, 1_800_000_000_123, 4);
+            HLCTimestamp second = new(3, 1_800_000_009_999, uint.MaxValue);
+            wal.Write([(140, [
+                new RaftLog { Id = 1, Term = 3, Type = RaftLogType.Committed, Time = first, LogType = "t", LogData = new byte[64 * 1024] },
+                new RaftLog { Id = 2, Term = 5, Type = RaftLogType.Proposed, Time = second, LogType = "t", LogData = [1, 2, 3] },
+            ])]);
+
+            Assert.Equal((3L, first), wal.GetTermAndTimeAt(140, 1));
+            Assert.Equal((5L, second), wal.GetTermAndTimeAt(140, 2));
+            Assert.Equal(wal.GetTermAt(140, 1), wal.GetTermAndTimeAt(140, 1).Term);
+        }
+        finally { cleanup(); }
+    }
+
+    [Fact]
+    public void GetTermAndTimeAt_AbsentId_ReturnsNegativeOneAndZeroTime()
+    {
+        // Same "absent" contract as GetTermAt: a hole, an id past the end and an empty partition are -1.
+        using IWAL wal = CreateWal(out Action cleanup);
+        try
+        {
+            Assert.Equal((-1L, HLCTimestamp.Zero), wal.GetTermAndTimeAt(141, 1));
+
+            wal.Write([(142, [Log(id: 1, term: 1), Log(id: 3, term: 9)])]);
+            Assert.Equal((-1L, HLCTimestamp.Zero), wal.GetTermAndTimeAt(142, 2));
+            Assert.Equal((-1L, HLCTimestamp.Zero), wal.GetTermAndTimeAt(142, 99));
+        }
+        finally { cleanup(); }
+    }
+
+    [Fact]
+    public void GetTermAndTimeAt_ZeroTermAndZeroTime_ReturnsThemNotAbsent()
+    {
+        // A present entry stored with term 0 and no timestamp (proto3 omits both on the wire) is
+        // present: term 0, time zero — not the -1 "absent" answer.
+        using IWAL wal = CreateWal(out Action cleanup);
+        try
+        {
+            wal.Write([(143, [new RaftLog { Id = 1, Term = 0, Type = RaftLogType.CommittedCheckpoint, LogType = "t" }])]);
+            Assert.Equal((0L, HLCTimestamp.Zero), wal.GetTermAndTimeAt(143, 1));
         }
         finally { cleanup(); }
     }

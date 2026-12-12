@@ -1064,6 +1064,9 @@ public class GrpcCommunication : ICommunication
             Forced = request.Forced,
             InstallPolling = request.InstallPolling,
             StatusQuery = request.StatusQuery,
+            TimeNode = request.Time.N,
+            TimePhysical = request.Time.L,
+            TimeCounter = request.Time.C,
         };
 
         Metadata metadata = BuildAuthMetadata(manager, "/Rafter/InstallSnapshot", grpcRequest);
