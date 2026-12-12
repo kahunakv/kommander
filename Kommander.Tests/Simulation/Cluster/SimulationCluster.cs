@@ -117,6 +117,11 @@ public sealed class SimulationCluster : IAsyncDisposable
     /// node's log, from the node's own contiguous resolved prefix against the most compacted log
     /// among the other running nodes: if even that log still begins at or below the node's
     /// prefix + 1, a backfill anchored there would have been served.</para>
+    ///
+    /// <para><b>What is not judged.</b> An import that answers a reseed the node asked for
+    /// (<see cref="IRaft.RequestReseedAsync"/>, or the application-floor repair). A reseed replaces
+    /// the application state whatever the log holds, so the node asks on purpose for a snapshot that
+    /// backfill could have served.</para>
     /// </summary>
     public IReadOnlyList<UnnecessarySnapshotImport> UnnecessarySnapshotImports
     {
@@ -129,6 +134,11 @@ public sealed class SimulationCluster : IAsyncDisposable
 
     private void RecordSnapshotImport(SimulationNode importer, int partitionId)
     {
+        // The observer runs when the import starts. The node clears its reseed request only after
+        // the install succeeds, so a pending reseed here is the one this snapshot answers.
+        if (importer.IsReseedPending(partitionId))
+            return;
+
         SimulatedWalPartitionSnapshot? own = importer.SimulatedWal?.Snapshot().Partition(partitionId);
         if (own is null)
             return;

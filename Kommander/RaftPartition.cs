@@ -418,6 +418,14 @@ public sealed class RaftPartition : IDisposable
     internal long AppendsAnsweredBeforeRestore => stateMachine.AppendsAnsweredBeforeRestore;
 
     /// <summary>
+    /// Whether this replica asked for a re-seed (<see cref="RequestReseedAsync"/>, or the
+    /// application-floor repair) that no snapshot has answered yet. Test-visible: the simulation
+    /// harness reads it when a snapshot import starts. An import that answers a re-seed is one the
+    /// replica asked for, whatever its log holds, so the harness must not call it unnecessary.
+    /// </summary>
+    internal bool IsReseedPending => stateMachine.IsReseedPending;
+
+    /// <summary>
     /// Leader-side non-contiguous-backfill status per follower for this partition — see
     /// <see cref="IRaft.GetBackfillStatuses"/>. Empty on a healthy partition; a plain thread-safe
     /// read, no executor round-trip.

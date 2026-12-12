@@ -503,18 +503,28 @@ public sealed class SimulationNode : IAsyncDisposable
     /// this is positive to prove the leader really reached the node inside that window; 0 when the
     /// node has no live manager or the partition is not materialized.
     /// </summary>
-    public long AppendsAnsweredBeforeRestore(int partitionId)
+    public long AppendsAnsweredBeforeRestore(int partitionId) =>
+        FindLivePartition(partitionId)?.AppendsAnsweredBeforeRestore ?? 0;
+
+    /// <summary>
+    /// Whether the partition asked for a reseed that no snapshot has answered yet, in this node's
+    /// current life. The cluster reads it when an import starts: an import that answers a reseed is
+    /// one the node asked for (see <see cref="SimulationCluster.UnnecessarySnapshotImports"/>). False
+    /// when the node has no live manager or the partition is not materialized.
+    /// </summary>
+    public bool IsReseedPending(int partitionId) =>
+        FindLivePartition(partitionId)?.IsReseedPending ?? false;
+
+    private RaftPartition? FindLivePartition(int partitionId)
     {
         if (!HasLiveManager)
-            return 0;
+            return null;
 
         IPartitionProvider provider = Manager;
 
-        RaftPartition? partition = partitionId == global::Kommander.System.RaftSystemConfig.SystemPartition
+        return partitionId == global::Kommander.System.RaftSystemConfig.SystemPartition
             ? provider.SystemPartition
             : provider.DataPartitions.FirstOrDefault(candidate => candidate.PartitionId == partitionId);
-
-        return partition?.AppendsAnsweredBeforeRestore ?? 0;
     }
 
     /// <summary>

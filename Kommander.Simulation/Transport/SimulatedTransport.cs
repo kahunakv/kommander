@@ -623,8 +623,11 @@ public sealed class SimulatedTransport : ICommunication
     ///
     /// <para><b>When the first copy is taken.</b> At send, which is when a real frame leaves the
     /// sender. With <see cref="SetLateSerialization"/> on for the receiver, at delivery instead.</para>
+    ///
+    /// <para>Internal so that <c>TestSimulatedTransportWireCopy</c> can compare what a receiver gets
+    /// with what the sender sent, field by field, without a cluster to route the message.</para>
     /// </summary>
-    private Func<AppendLogsRequest> Serialize(AppendLogsRequest request, string to)
+    internal Func<AppendLogsRequest> Serialize(AppendLogsRequest request, string to)
     {
         if (IsLateSerialized(to))
             return () => DeepCopy(request);
@@ -634,7 +637,7 @@ public sealed class SimulatedTransport : ICommunication
     }
 
     /// <inheritdoc cref="Serialize(AppendLogsRequest, string)"/>
-    private Func<BatchRequestsRequest> Serialize(BatchRequestsRequest request, string to)
+    internal Func<BatchRequestsRequest> Serialize(BatchRequestsRequest request, string to)
     {
         // The pooled containers are always copied at once: the pool takes them back when the send
         // returns, whatever the receiver. Only the entries inside may wait for a late copy.
@@ -693,6 +696,13 @@ public sealed class SimulatedTransport : ICommunication
     /// <summary>
     /// Copies one batch item. Only <c>AppendLogs</c> carries objects a sender changes after the
     /// send; the other requests hold values only, and the sender never changes them.
+    ///
+    /// <para><b>Every payload slot must be listed here.</b> A slot this copy leaves out reaches the
+    /// receiver as null, and the in-memory receive path dereferences it. The <c>Reseed</c> slot was
+    /// once missing: the leader threw <see cref="NullReferenceException"/> in
+    /// <c>RaftRpcRouter.ReceiveReseedRequest</c>, and a node that asked for a reseed never got its
+    /// snapshot (found by the Kahuna simulation). <c>TestSimulatedTransportWireCopy</c> fails when a
+    /// new property of <see cref="BatchRequestsRequestItem"/> is not copied.</para>
     /// </summary>
     private static BatchRequestsRequestItem CopyItem(BatchRequestsRequestItem item, AppendLogsRequest? appendLogs) =>
         new()
@@ -706,8 +716,23 @@ public sealed class SimulatedTransport : ICommunication
             AppendLogs = appendLogs,
             CompleteAppendLogs = item.CompleteAppendLogs,
             TransferLeadershipSuggestion = item.TransferLeadershipSuggestion,
+            Reseed = item.Reseed,
         };
 
+    /// <summary>
+    /// Copies an append the way the gRPC transport carries it: every field the wire sends.
+    ///
+    /// <para><b>What it leaves out, and why.</b> <c>GrpcLogCache</c> is <c>[JsonIgnore]</c> and a
+    /// sender-side cache: no transport sends it. <c>DispatchStageTicks</c> is internal and local
+    /// to the sender. Both are absent on a real receiver too.</para>
+    ///
+    /// <para><b>The retention fields matter to more than the follower.</b> A follower holds its WAL
+    /// compaction at <c>RetentionFloor</c> (within <c>RetentionBudget</c>) so that it can serve a
+    /// lagging replica by backfill if it leads next. Without the two fields each follower read zero,
+    /// and only the leader kept the log for a lagging replica. A new leader then sent a snapshot
+    /// where production sends a backfill. <c>TestSimulatedTransportWireCopy</c> fails when a new
+    /// property of <see cref="AppendLogsRequest"/> or <see cref="RaftLog"/> is not copied.</para>
+    /// </summary>
     private static AppendLogsRequest DeepCopy(AppendLogsRequest request) =>
         new(
             request.Partition,
@@ -719,6 +744,8 @@ public sealed class SimulatedTransport : ICommunication
             request.PrevLogTerm)
         {
             Quiesce = request.Quiesce,
+            RetentionFloor = request.RetentionFloor,
+            RetentionBudget = request.RetentionBudget,
         };
 
     private static RaftLog DeepCopy(RaftLog log) => new()
