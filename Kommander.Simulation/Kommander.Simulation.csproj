@@ -16,7 +16,7 @@
     <Nullable>enable</Nullable>
     <IsPackable>true</IsPackable>
     <PackageId>Kommander.Simulation</PackageId>
-    <Version>1.16.4</Version>
+    <Version>1.16.5</Version>
     <Description>Deterministic simulation testing primitives for Kommander: virtual time, a simulated transport and write-ahead log, seeded randomness, replayable plans and a plan shrinker</Description>
     <Authors>Andres Gutierrez</Authors>
     <Company>Andres Gutierrez</Company>
