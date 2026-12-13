@@ -418,13 +418,16 @@ public static class ClusterInvariantSet
     /// <param name="RangeEnd">Highest index the read covered.</param>
     /// <param name="ByIndex">Committed entries the node actually holds, keyed by index.</param>
     /// <param name="AwaitingMarkerByIndex">
-    /// Entries a leader holds inside the range whose stored row is still proposed, keyed by index.
+    /// Entries a node holds inside the range whose stored row is still proposed, keyed by index.
     /// With <c>WalSingleFsyncCommit</c> a leader commits when the propose quorum is durable, sends
     /// the resolution, and writes its own commit marker afterwards (the marker can also be held for
     /// the partition's next write, or fail). In that interval a follower can hold the row as
     /// committed while the leader's row is still proposed. The leader holds the entry, so this is
-    /// not a hole. Empty for a node that is not a leader, and never fed to the agreement check: a
-    /// proposed row is evidence only of what its own leader committed.
+    /// not a hole. A follower's commit index covers an id only once the write that resolved it
+    /// landed, so its proposed row there is the committed entry under a failed marker write, or a
+    /// defect. Never recorded as a committed entry: a proposed row is judged against the entry the
+    /// run recorded from a committed row, by <see cref="CheckLeaderCompleteness"/> for a leader and
+    /// by <see cref="CheckFollowerProposedRowsAgree"/> for any other node.
     /// </param>
     public sealed record NodeCommittedWindow(
         string Endpoint,
@@ -708,6 +711,65 @@ public static class ClusterInvariantSet
             }
 
             recordedByIndex[fingerprint.LogId] = fingerprint;
+        }
+    }
+
+    /// <summary>
+    /// Checks <see cref="CommittedEntriesAgree"/> over the rows a node that is not a leader holds as
+    /// proposed at or below its own commit index
+    /// (<see cref="NodeCommittedWindow.AwaitingMarkerByIndex"/>), against the committed entry the run
+    /// recorded at that index.
+    ///
+    /// <para><b>Why a proposed row is judged at all.</b> The commit index a node publishes is a
+    /// promise that the rows under it are the committed entries: a consumer that reads a follower's
+    /// log up to it applies what it reads. A row whose commit marker did not land yet is the same
+    /// entry and agrees. A deposed leader's row that the index covers while the new leader's
+    /// replacement still waits on the disk does not agree, and
+    /// <see cref="CheckCommittedEntriesAgree"/> never saw it, because it compares committed rows only
+    /// (Kahuna simulation, seed 906: a follower published 10 while it held term 1 at 9, and the
+    /// cluster committed term 3 there).</para>
+    ///
+    /// <para><b>What it does not do.</b> A proposed row never becomes the recorded entry, so an index
+    /// no node holds as committed yet is not judged. A leader's rows are left to
+    /// <see cref="CheckLeaderCompleteness"/>, which judges them the same way under its own rule.
+    /// Runs after <see cref="CheckCommittedEntriesAgree"/>, which records the entries.</para>
+    /// </summary>
+    public static void CheckFollowerProposedRowsAgree(
+        int stepNumber,
+        IReadOnlyList<RaftPartitionView> views,
+        IReadOnlyList<NodeCommittedWindow> windows,
+        IReadOnlyDictionary<long, CommittedEntryFingerprint> recordedByIndex)
+    {
+        foreach (NodeCommittedWindow window in windows)
+        {
+            if (window.AwaitingMarkerByIndex is null || window.AwaitingMarkerByIndex.Count == 0)
+                continue;
+
+            bool leads = views.Any(view =>
+                view.Role == RaftNodeState.Leader
+                && string.Equals(view.Endpoint, window.Endpoint, StringComparison.Ordinal));
+
+            if (leads)
+                continue;
+
+            foreach ((long index, CommittedEntryFingerprint held) in window.AwaitingMarkerByIndex.OrderBy(pair => pair.Key))
+            {
+                if (!recordedByIndex.TryGetValue(index, out CommittedEntryFingerprint? recorded))
+                    continue;
+
+                if (recorded.DescribesSameEntryAs(held))
+                    continue;
+
+                throw Violation(
+                    CommittedEntriesAgree,
+                    stepNumber,
+                    $"Committed index {index} disagrees across nodes. " +
+                    $"'{recorded.Endpoint}' holds term {recorded.Term} type " +
+                    $"'{recorded.LogType}' payload {recorded.PayloadHash}; " +
+                    $"'{held.Endpoint}' holds term {held.Term} type " +
+                    $"'{held.LogType}' payload {held.PayloadHash} as a proposed row under its commit " +
+                    $"index {window.RangeEnd}.");
+            }
         }
     }
 

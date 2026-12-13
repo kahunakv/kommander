@@ -167,6 +167,17 @@ public interface IRaftWalFacade
     void MarkDurablyWritten(long minLogIndex, long maxLogIndex, long[]? sparseLogIds) { }
 
     /// <summary>
+    /// Releases the publish hold that the WAL operation <paramref name="operationId"/> took at
+    /// enqueue, if any. A follower append holds <see cref="GetDurableCommitIndex"/> below the lowest
+    /// id it writes that the node had not resolved before it, because the row the disk holds there
+    /// can be a deposed leader's entry until the write lands. Called by the completion router for
+    /// every completion, success or failure, after <see cref="MarkDurablyWritten"/> and
+    /// <see cref="RegressFrontiersAfterFailedWriteAsync"/>, and before any fence can discard the
+    /// completion. Default no-op for facades that do not track durability.
+    /// </summary>
+    void ReleasePublishHold(long operationId) { }
+
+    /// <summary>
     /// Records that a successful WAL write carried resolved rows spanning
     /// <paramref name="resolvedMinLogIndex"/>..<paramref name="resolvedMaxLogIndex"/> (-1 when it
     /// carried none), and whether its batch was fsynced. Feeds the durable resolution frontier that

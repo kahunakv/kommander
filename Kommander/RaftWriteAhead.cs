@@ -303,14 +303,51 @@ public sealed class RaftWriteAhead
     //
     // durablePresentIndex is the presence frontier advanced only on a SUCCESSFUL completion
     // (MarkDurablyWritten), gap-buffered like presentIndex. publishedCommitIndex is the high-water
-    // mark of min(commitIndex, durablePresentIndex): it covers an id only once this node both knows
-    // the id resolved and holds it on disk, and it never moves backwards within one process
-    // lifetime (a restore re-derives it from the disk, which is the one legitimate reset). It is
+    // mark of min(commitIndex, durablePresentIndex, publishHoldFloor): it covers an id only once
+    // this node both knows the id resolved and holds that entry on disk (a row of the same id from
+    // an older term does not count; see the publish holds below), and it never moves backwards
+    // within one process lifetime (a restore re-derives it from the disk, which is the one
+    // legitimate reset). It is
     // what GetDurableCommitIndex publishes to IRaft.GetCommitIndex and the partition view; the
     // protocol paths keep reading GetCommitIndex. Single writer: the partition executor.
     private long durablePresentIndex = 1;
 
     private readonly SortedSet<long> pendingDurable = new();
+
+    // ── Publish holds ──────────────────────────────────────────────────────────────────────
+    // durablePresentIndex counts a row by its id only, so it cannot see that a queued write
+    // REPLACES the row it already counted. A follower that holds a deposed leader's Proposed rows
+    // at 9 and 10 keeps them inside durablePresentIndex; when the new leader's rows for 9 and 10
+    // arrive typed Committed, the enqueue advances commitIndex over them at once, and the minimum
+    // of the two frontiers then published 10 while the disk still held the old term at 9 and the
+    // replacement waited in the WAL queue (Kahuna simulation, seed 906, slow log in Blocking mode:
+    // committed index 9 disagreed across nodes). A logical-latency store lands a queued write at
+    // once, so no simulation reached the window; a real disk holds it open for the replacement's
+    // whole write.
+    //
+    // A publish hold closes it: each follower append records, under its operation id, the lowest
+    // id it writes that this node had not resolved before the batch, and publishedCommitIndex may
+    // not cover that id until the operation completes (ReleasePublishHold, called by the
+    // completion router for a success or a failure). The follower cannot tell a divergent row
+    // from a re-shipped copy of the same entry without a read, so every such append holds,
+    // commit markers over present Proposed rows included: on a follower the published index
+    // moves when the marker write completes rather than when it is queued. A first write needs
+    // no hold (durablePresentIndex already waits for it), but it is held too, because whether an
+    // earlier queued write put a row at the id is not always visible here: a failed write
+    // regresses presentIndex below rows that later writes queued. Ids resolved before the batch
+    // are not held: a re-ship of a resolved row writes the entry the node already published, and
+    // holding it would stall the published index behind every overlapping backfill.
+    //
+    // The hold is a separate cap rather than a lowered durablePresentIndex on purpose. A
+    // completion re-certifies only the ids its own write carried, so a lowered frontier would stop
+    // at the first id above the replaced row that the batch did not re-write, and the frontier the
+    // follower reports to its leader (GetDurableCommitFrontier) would drop with it. The leader's
+    // own paths take no hold: a leader commits at the propose quorum and writes its marker over
+    // the same entry later by design. Single writer: the partition executor.
+    private readonly Dictionary<long, long> publishHolds = new();
+
+    // Lowest id in publishHolds (exclusive cap on publishedCommitIndex), long.MaxValue when empty.
+    private long publishHoldFloor = long.MaxValue;
 
     // ── Durable resolution ─────────────────────────────────────────────────────────────────
     // durablePresentIndex certifies that a ROW is on disk. It says nothing about whether the row's
@@ -1023,6 +1060,12 @@ public sealed class RaftWriteAhead
         // for the same reason.
         pendingDurable.Clear();
         durablePresentIndex = presentIndex;
+
+        // No write of this process is queued at a restore, and every row read above is the one the
+        // disk holds, so nothing is held.
+        publishHolds.Clear();
+        publishHoldFloor = long.MaxValue;
+
         Volatile.Write(ref publishedCommitIndex, Math.Min(commitIndex, durablePresentIndex));
 
         // The restored commit frontier was read from resolved rows on the disk, so every
@@ -2063,8 +2106,11 @@ public sealed class RaftWriteAhead
     /// the skipped id's own write may have been the one that failed. Gap-buffered like the
     /// optimistic frontiers: completions arrive in per-partition FIFO order, but a batch written
     /// over a hole (the unanchored live-propose broadcast) must not certify the hole. Ids at or
-    /// below the frontier are re-writes (commit markers over present rows) and are ignored. Runs
-    /// on the partition executor, the single writer of the frontier fields.</para>
+    /// below the frontier are re-writes (commit markers over present rows, or the replacement of a
+    /// divergent row) and are ignored here: the frontier counts rows by id, and the publish hold
+    /// that the write took at enqueue (<see cref="ReleasePublishHold"/>) is what keeps a replaced
+    /// row from being published. Runs on the partition executor, the single writer of the
+    /// frontier fields.</para>
     /// </summary>
     public void MarkDurablyWritten(long minLogIndex, long maxLogIndex, long[]? sparseLogIds)
     {
@@ -2091,7 +2137,10 @@ public sealed class RaftWriteAhead
     /// The commit index this node PUBLISHES outside the replication protocol
     /// (<see cref="IRaft.GetCommitIndex"/>, the partition view): the highest id that is both
     /// resolved and durably held here, never lower than a value returned earlier in this process
-    /// lifetime. <see cref="GetCommitIndex"/> is the protocol-facing frontier instead: it advances
+    /// lifetime. "Held" means the resolved entry itself: while a follower's queued write replaces
+    /// the row at an id (a deposed leader's tail), a publish hold keeps the index below that id, so
+    /// an observer that reads rows up to it never reads the replaced entry.
+    /// <see cref="GetCommitIndex"/> is the protocol-facing frontier instead: it advances
     /// when a write is accepted and the failed-write repair lowers it, which is what the leader's
     /// re-ship needs to see and what an observer must not. Safe to read from any thread: one
     /// volatile field, written only on the partition executor and only upwards.
@@ -2271,17 +2320,72 @@ public sealed class RaftWriteAhead
     }
 
     /// <summary>
-    /// Raises the published commit index to min(commitIndex, durablePresentIndex) when that is
-    /// higher. Called after every advance of either frontier; never lowers the value, which is the
-    /// whole point (see the field comment). The volatile write pairs with the volatile read in
-    /// <see cref="GetDurableCommitIndex"/> so a foreign thread never sees a torn or stale-low value.
+    /// Raises the published commit index to min(commitIndex, durablePresentIndex,
+    /// publishHoldFloor) when that is higher. Called after every advance of either frontier and
+    /// after a publish hold is released; never lowers the value, which is the whole point (see the
+    /// field comment). A hold only stops an advance: it cannot take back a value already published,
+    /// which is why the hold is taken before the enqueue path moves the commit frontier. The
+    /// volatile write pairs with the volatile read in <see cref="GetDurableCommitIndex"/> so a
+    /// foreign thread never sees a torn or stale-low value.
     /// </summary>
     private void RefreshPublishedCommitIndex()
     {
-        long candidate = Math.Min(commitIndex, durablePresentIndex);
+        long candidate = Math.Min(Math.Min(commitIndex, durablePresentIndex), publishHoldFloor);
         if (candidate > publishedCommitIndex)
             Volatile.Write(ref publishedCommitIndex, candidate);
     }
+
+    /// <summary>
+    /// Records that the follower append <paramref name="operationId"/> writes
+    /// <paramref name="lowestId"/> and nothing lower that this node had not resolved before it, so
+    /// the published commit index stays below <paramref name="lowestId"/> until the operation
+    /// completes. See the field comment on <c>publishHolds</c>. Executor thread only.
+    /// </summary>
+    private void AddPublishHold(long operationId, long lowestId)
+    {
+        publishHolds[operationId] = lowestId;
+        if (lowestId < publishHoldFloor)
+            publishHoldFloor = lowestId;
+    }
+
+    /// <summary>
+    /// Releases the publish hold of the WAL operation <paramref name="operationId"/>, if it took
+    /// one, and lets the published commit index advance again.
+    /// <para>
+    /// The completion router calls this for every completion, success or failure, and AFTER the
+    /// completion's own frontier updates. The order matters on a failure: the failed-write repair
+    /// lowers the commit frontier below the range whose replacement never landed, and a release
+    /// before that repair would let the refresh cover the old row the disk still holds. On a
+    /// success, <see cref="MarkDurablyWritten"/> runs first and the refresh here is the one that
+    /// moves the published index. An unknown id is a no-op: most operations take no hold.
+    /// Executor thread only.
+    /// </para>
+    /// </summary>
+    public void ReleasePublishHold(long operationId)
+    {
+        if (publishHolds.Count == 0 || !publishHolds.Remove(operationId, out long releasedId))
+            return;
+
+        if (releasedId == publishHoldFloor)
+        {
+            long floor = long.MaxValue;
+            foreach (long heldId in publishHolds.Values)
+            {
+                if (heldId < floor)
+                    floor = heldId;
+            }
+
+            publishHoldFloor = floor;
+        }
+
+        RefreshPublishedCommitIndex();
+    }
+
+    /// <summary>
+    /// Lowest id a queued follower append holds the published commit index below, or -1 when no
+    /// hold is active. Test-visible for the same reason as <see cref="GetDurablePresentIndex"/>.
+    /// </summary>
+    public long GetPublishHoldFloor() => publishHoldFloor == long.MaxValue ? -1 : publishHoldFloor;
 
     /// <summary>
     /// Seeds the in-memory commit/propose frontier to a freshly installed snapshot boundary at
@@ -2961,7 +3065,21 @@ public sealed class RaftWriteAhead
             throw;
         }
 
-        // Enqueue succeeded: advance the commit frontier over this batch's resolved ids. Ascending
+        // Enqueue succeeded. Before the commit frontier moves over this batch, hold the published
+        // index below the lowest id the batch writes that was not resolved before it: the row the
+        // disk holds there may be another term's entry until this write lands (see the field
+        // comment on publishHolds). Read before AdvanceCommitFrontier, which changes the answer.
+        long lowestUnresolved = long.MaxValue;
+        foreach (RaftLog log in logsToWrite)
+        {
+            if (log.Id < lowestUnresolved && log.Id >= commitIndex && !pendingResolved.Contains(log.Id))
+                lowestUnresolved = log.Id;
+        }
+
+        if (lowestUnresolved != long.MaxValue)
+            AddPublishHold(operation.OperationId, lowestUnresolved);
+
+        // Advance the commit frontier over this batch's resolved ids. Ascending
         // order (orderedLogs is sorted) keeps the drain cheap; AdvanceCommitFrontier still buffers
         // any id that sits above an unfilled gap so the frontier never overshoots a hole.
         foreach (long id in resolvedThisBatch)

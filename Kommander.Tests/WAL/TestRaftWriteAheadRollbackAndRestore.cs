@@ -320,14 +320,16 @@ public sealed class TestRaftWriteAheadRollbackAndRestore
     }
 
     /// <summary>
-    /// Everything the completion router records for a successful completion: durable presence and
-    /// resolution. The published index is "resolved AND durably held", so marking durability alone
-    /// never publishes — resolution must be recorded too.
+    /// Everything the completion router records for a successful completion: durable presence,
+    /// resolution, and the release of the operation's publish hold. The published index is
+    /// "resolved AND durably held", so marking durability alone never publishes — resolution must
+    /// be recorded too, and a follower append holds the index until its completion is routed.
     /// </summary>
     private static void Written(RaftWriteAhead writeAhead, RaftWalCompletion completion)
     {
         writeAhead.MarkDurablyWritten(completion.MinLogIndex, completion.WrittenMaxLogIndex, completion.SparseLogIds);
         writeAhead.MarkResolutionWritten(completion.ResolvedMinLogIndex, completion.ResolvedMaxLogIndex, completion.ResolvedSparseLogIds, completion.Synced);
+        writeAhead.ReleasePublishHold(completion.OperationId);
     }
 
     /// <summary>

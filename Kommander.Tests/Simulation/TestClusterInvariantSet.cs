@@ -353,6 +353,108 @@ public sealed class TestClusterInvariantSet
         Assert.Contains("different entry", error.Message, StringComparison.Ordinal);
     }
 
+    // ── Follower proposed rows under the commit index ─────────────────────
+
+    /// <summary>
+    /// Kahuna simulation seed 906: a follower published commit index 10 while it held a deposed
+    /// leader's term-1 row at 9 as proposed, and the cluster committed term 3 there. The committed
+    /// agreement check never saw the row, because it is not a committed row.
+    /// </summary>
+    [Fact]
+    public void FollowerProposedRows_FireOnADivergentRowUnderTheCommitIndex()
+    {
+        List<RaftPartitionView> views =
+        [
+            View("node0", RaftNodeState.Follower, term: 3, commitIndex: 10),
+            View("node2", RaftNodeState.Leader, term: 3, commitIndex: 16),
+        ];
+
+        ClusterInvariantSet.NodeCommittedWindow followerWindow = new(
+            "node0",
+            RangeStart: 1,
+            RangeEnd: 10,
+            ByIndex: new Dictionary<long, CommittedEntryFingerprint>
+            {
+                [8] = Fingerprint("node0", index: 8, term: 1, payload: "h"),
+            },
+            AwaitingMarkerByIndex: new Dictionary<long, CommittedEntryFingerprint>
+            {
+                [9] = Fingerprint("node0", index: 9, term: 1, payload: "old"),
+                [10] = Fingerprint("node0", index: 10, term: 1, payload: "older"),
+            });
+
+        Dictionary<long, CommittedEntryFingerprint> recorded = new()
+        {
+            [9] = Fingerprint("node2", index: 9, term: 3, payload: "new"),
+        };
+
+        InvariantViolationException error = Assert.Throws<InvariantViolationException>(
+            () => ClusterInvariantSet.CheckFollowerProposedRowsAgree(9, views, [followerWindow], recorded));
+
+        Assert.Equal(ClusterInvariantSet.CommittedEntriesAgree, error.InvariantName);
+        Assert.Contains("Committed index 9", error.Message, StringComparison.Ordinal);
+        Assert.Contains("node0", error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A follower row whose commit marker did not land is the committed entry, so it agrees. An
+    /// index no node holds as committed yet is not judged: a proposed row never becomes the
+    /// recorded entry.
+    /// </summary>
+    [Fact]
+    public void FollowerProposedRows_AllowTheSameEntryAndAnUnrecordedIndex()
+    {
+        List<RaftPartitionView> views = [View("node0", RaftNodeState.Follower, term: 3, commitIndex: 3)];
+
+        ClusterInvariantSet.NodeCommittedWindow window = new(
+            "node0",
+            RangeStart: 1,
+            RangeEnd: 3,
+            ByIndex: new Dictionary<long, CommittedEntryFingerprint>(),
+            AwaitingMarkerByIndex: new Dictionary<long, CommittedEntryFingerprint>
+            {
+                [2] = Fingerprint("node0", index: 2, term: 3, payload: "b"),
+                [3] = Fingerprint("node0", index: 3, term: 3, payload: "c"),
+            });
+
+        Dictionary<long, CommittedEntryFingerprint> recorded = new()
+        {
+            [2] = Fingerprint("node1", index: 2, term: 3, payload: "b"),
+        };
+
+        ClusterInvariantSet.CheckFollowerProposedRowsAgree(9, views, [window], recorded);
+    }
+
+    /// <summary>
+    /// A leader's proposed rows are <see cref="ClusterInvariantSet.CheckLeaderCompleteness"/>'s to
+    /// judge, under its own rule name, so this check leaves them alone.
+    /// </summary>
+    [Fact]
+    public void FollowerProposedRows_LeaveALeaderToLeaderCompleteness()
+    {
+        List<RaftPartitionView> views = [View("node1", RaftNodeState.Leader, term: 3, commitIndex: 2)];
+
+        ClusterInvariantSet.NodeCommittedWindow leaderWindow = new(
+            "node1",
+            RangeStart: 1,
+            RangeEnd: 2,
+            ByIndex: new Dictionary<long, CommittedEntryFingerprint>
+            {
+                [1] = Fingerprint("node1", index: 1, term: 3, payload: "a"),
+            },
+            AwaitingMarkerByIndex: new Dictionary<long, CommittedEntryFingerprint>
+            {
+                [2] = Fingerprint("node1", index: 2, term: 3, payload: "other"),
+            });
+
+        Dictionary<long, CommittedEntryFingerprint> recorded = new()
+        {
+            [2] = Fingerprint("node2", index: 2, term: 3, payload: "b"),
+        };
+
+        ClusterInvariantSet.CheckFollowerProposedRowsAgree(9, views, [leaderWindow], recorded);
+    }
+
     /// <summary>A follower with a hole is not this rule's business; only a leader must be complete.</summary>
     [Fact]
     public void LeaderCompleteness_IgnoresAFollower()

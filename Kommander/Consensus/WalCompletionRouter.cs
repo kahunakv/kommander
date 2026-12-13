@@ -156,6 +156,16 @@ internal sealed class WalCompletionRouter
                     completion.MinLogIndex, completion.MaxLogIndex, regressPresence, regressCommit).ConfigureAwait(false);
         }
 
+        // ── Publish hold release ───────────────────────────────────────────────
+        // A follower append held the published commit index below the lowest unresolved id it
+        // writes, because the disk can hold another term's row there until the write lands. The
+        // write has now landed or failed. Released AFTER both blocks above: on a failure the repair
+        // has lowered the commit frontier, so the refresh cannot cover the row the disk still
+        // holds; on a success the durable advance is already recorded. Before the fences, for the
+        // reason the durable advance gives: a hold that a fenced completion never released would
+        // pin the published index for the rest of the run.
+        wal.ReleasePublishHold(completion.OperationId);
+
         // ── Term fence ─────────────────────────────────────────────────────────
         // A completion submitted when the node was in an earlier term must not
         // advance state after a leadership or followership change.  Term -1 means

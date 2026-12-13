@@ -46,11 +46,11 @@ public sealed class TestDurableCommitFrontier
 
             // Entry 2 accepted, then its write fails: the protocol frontier goes 2 -> 1, the
             // published index never reached 2 and stays at 1.
-            await Append(writeAhead, Committed(2));
+            RaftWalCompletion refused = await Append(writeAhead, Committed(2));
             Assert.Equal(2, writeAhead.GetCommitIndex());
             Assert.Equal(1, writeAhead.GetDurableCommitIndex());
 
-            await writeAhead.RegressFrontiersAfterFailedWriteAsync(2, 2, regressPresence: true, regressCommit: true);
+            await FailedAsync(writeAhead, refused);
             Assert.Equal(1, writeAhead.GetCommitIndex());
             Assert.Equal(1, writeAhead.GetDurableCommitIndex());
 
@@ -109,16 +109,120 @@ public sealed class TestDurableCommitFrontier
 
         try
         {
-            await Append(writeAhead, Committed(1), Committed(2), Committed(3));
+            RaftWalCompletion batch = await Append(writeAhead, Committed(1), Committed(2), Committed(3));
             Assert.Equal(3, writeAhead.GetCommitIndex());
 
+            // The batch's completion as if it had carried 1 and 3 only, then its hold released.
             writeAhead.MarkDurablyWritten(1, 3, sparseLogIds: [1, 3]);
+            writeAhead.ReleasePublishHold(batch.OperationId);
             Assert.Equal(1, writeAhead.GetDurablePresentIndex());
             Assert.Equal(1, writeAhead.GetDurableCommitIndex());
 
             writeAhead.MarkDurablyWritten(2, 2, sparseLogIds: null);
             Assert.Equal(3, writeAhead.GetDurablePresentIndex());
             Assert.Equal(3, writeAhead.GetDurableCommitIndex());
+        }
+        finally
+        {
+            partition.Dispose();
+            manager.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// The shape of Kahuna simulation seed 906 (slow log in Blocking mode), at the frontier level.
+    /// A follower holds a deposed leader's Proposed rows at 9 and 10, term 1. The new leader's rows
+    /// for 9 to 11, term 3, arrive typed Committed. The enqueue moves the protocol frontier over them
+    /// at once, and the durable frontier already counts 9 and 10 by id, so before the publish hold
+    /// the published index covered 10 while the disk still held term 1 there and the replacement
+    /// waited in the WAL queue.
+    ///
+    /// <para>The completion is routed by hand, so the window between "queued" and "landed" is
+    /// observable here. It must publish nothing above 8 until the replacement's own completion is
+    /// routed, and the durable advance alone must not be enough: the router releases the hold after
+    /// it. Also covered: a re-shipped resolved row (8) takes no hold, and a second queued append
+    /// keeps its own hold when the first one is released.</para>
+    /// </summary>
+    [Fact]
+    public async Task ReplacementOfADivergentRow_IsNotPublished_UntilItsWriteCompletes()
+    {
+        RaftWriteAhead writeAhead = CreateWriteAhead(out RaftManager manager, out RaftPartition partition);
+
+        try
+        {
+            Written(writeAhead, await Append(writeAhead, Enumerable.Range(1, 8).Select(id => Committed(id, term: 1)).ToArray()));
+            Written(writeAhead, await Append(writeAhead, Proposed(9, term: 1), Proposed(10, term: 1)));
+
+            Assert.Equal(8, writeAhead.GetDurableCommitIndex());
+            Assert.Equal(10, writeAhead.GetDurablePresentIndex());
+            Assert.Equal(-1, writeAhead.GetPublishHoldFloor());
+
+            // The replacement, with an overlapping re-ship of the resolved row 8.
+            RaftWalCompletion replacement = await Append(
+                writeAhead,
+                Committed(8, term: 1), Committed(9, term: 3), Committed(10, term: 3), Committed(11, term: 3));
+
+            Assert.Equal(11, writeAhead.GetCommitIndex());
+            Assert.Equal(10, writeAhead.GetDurablePresentIndex());
+            Assert.Equal(9, writeAhead.GetPublishHoldFloor());
+            Assert.Equal(8, writeAhead.GetDurableCommitIndex());
+
+            // A second append queued behind it holds from its own lowest unresolved id.
+            RaftWalCompletion next = await Append(writeAhead, Committed(12, term: 3));
+            Assert.Equal(9, writeAhead.GetPublishHoldFloor());
+
+            // The replacement lands. The durable advance alone does not publish it.
+            writeAhead.MarkDurablyWritten(replacement.MinLogIndex, replacement.WrittenMaxLogIndex, replacement.SparseLogIds);
+            Assert.Equal(11, writeAhead.GetDurablePresentIndex());
+            Assert.Equal(8, writeAhead.GetDurableCommitIndex());
+
+            writeAhead.ReleasePublishHold(replacement.OperationId);
+            Assert.Equal(12, writeAhead.GetPublishHoldFloor());
+            Assert.Equal(11, writeAhead.GetDurableCommitIndex());
+
+            Written(writeAhead, next);
+            Assert.Equal(-1, writeAhead.GetPublishHoldFloor());
+            Assert.Equal(12, writeAhead.GetDurableCommitIndex());
+        }
+        finally
+        {
+            partition.Dispose();
+            manager.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// A replacement write that fails leaves the divergent row on disk. The router runs the
+    /// failed-write repair before it releases the hold, so the refresh at the release sees the
+    /// lowered protocol frontier and cannot cover the old row. The leader's re-ship then publishes
+    /// the ids only once its own write lands.
+    /// </summary>
+    [Fact]
+    public async Task FailedReplacement_KeepsTheDivergentRowUnpublished_UntilTheReshipLands()
+    {
+        RaftWriteAhead writeAhead = CreateWriteAhead(out RaftManager manager, out RaftPartition partition);
+
+        try
+        {
+            Written(writeAhead, await Append(writeAhead, Committed(1, term: 1), Committed(2, term: 1)));
+            Written(writeAhead, await Append(writeAhead, Proposed(3, term: 1), Proposed(4, term: 1)));
+            Assert.Equal(2, writeAhead.GetDurableCommitIndex());
+
+            RaftWalCompletion refused = await Append(writeAhead, Committed(3, term: 2), Committed(4, term: 2));
+            Assert.Equal(4, writeAhead.GetCommitIndex());
+            Assert.Equal(2, writeAhead.GetDurableCommitIndex());
+
+            await FailedAsync(writeAhead, refused);
+            Assert.Equal(2, writeAhead.GetCommitIndex());
+            Assert.Equal(-1, writeAhead.GetPublishHoldFloor());
+            Assert.Equal(2, writeAhead.GetDurableCommitIndex());
+
+            RaftWalCompletion reship = await Append(writeAhead, Committed(3, term: 2), Committed(4, term: 2));
+            Assert.Equal(4, writeAhead.GetCommitIndex());
+            Assert.Equal(2, writeAhead.GetDurableCommitIndex());
+
+            Written(writeAhead, reship);
+            Assert.Equal(4, writeAhead.GetDurableCommitIndex());
         }
         finally
         {
@@ -509,17 +613,39 @@ public sealed class TestDurableCommitFrontier
         return completion;
     }
 
-    /// <summary>What the completion router does for a successful completion.</summary>
-    private static void Durable(RaftWriteAhead writeAhead, RaftWalCompletion completion) =>
+    /// <summary>
+    /// What the completion router does for a successful completion to the published index: the
+    /// durable advance, then the release of the operation's publish hold.
+    /// </summary>
+    private static void Durable(RaftWriteAhead writeAhead, RaftWalCompletion completion)
+    {
         writeAhead.MarkDurablyWritten(completion.MinLogIndex, completion.WrittenMaxLogIndex, completion.SparseLogIds);
+        writeAhead.ReleasePublishHold(completion.OperationId);
+    }
 
-    /// <summary>Everything the completion router records for a successful completion: presence and resolution.</summary>
+    /// <summary>
+    /// Everything the completion router records for a successful completion: presence, resolution,
+    /// and the release of the publish hold, in the router's order.
+    /// </summary>
     private static void Written(RaftWriteAhead writeAhead, RaftWalCompletion completion)
     {
-        Durable(writeAhead, completion);
+        writeAhead.MarkDurablyWritten(completion.MinLogIndex, completion.WrittenMaxLogIndex, completion.SparseLogIds);
         writeAhead.MarkResolutionWritten(
             completion.ResolvedMinLogIndex, completion.ResolvedMaxLogIndex,
             completion.ResolvedSparseLogIds, completion.Synced);
+        writeAhead.ReleasePublishHold(completion.OperationId);
+    }
+
+    /// <summary>
+    /// What the completion router does for a follower append that FAILED, in the router's order:
+    /// the failed-write repair first, then the release of the publish hold. The completion itself
+    /// reported success (the in-memory store took the write); the test decides it failed.
+    /// </summary>
+    private static async Task FailedAsync(RaftWriteAhead writeAhead, RaftWalCompletion completion)
+    {
+        await writeAhead.RegressFrontiersAfterFailedWriteAsync(
+            completion.MinLogIndex, completion.MaxLogIndex, regressPresence: true, regressCommit: true);
+        writeAhead.ReleasePublishHold(completion.OperationId);
     }
 
     private static RaftLog Committed(long id, long term = 1) => new()

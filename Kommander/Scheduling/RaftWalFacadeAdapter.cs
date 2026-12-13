@@ -67,6 +67,9 @@ internal sealed class RaftWalFacadeAdapter : Scheduling.IRaftWalFacade
     public void MarkDurablyWritten(long minLogIndex, long maxLogIndex, long[]? sparseLogIds) =>
         wal.MarkDurablyWritten(minLogIndex, maxLogIndex, sparseLogIds);
 
+    // Explicit forward for the same reason: the interface default is a no-op.
+    public void ReleasePublishHold(long operationId) => wal.ReleasePublishHold(operationId);
+
     public void MarkResolutionWritten(long resolvedMinLogIndex, long resolvedMaxLogIndex, bool synced) =>
         wal.MarkResolutionWritten(resolvedMinLogIndex, resolvedMaxLogIndex, synced);
 

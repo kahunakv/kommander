@@ -462,6 +462,13 @@ public interface IRaft
     /// the internal repair for such a write (which lowers the protocol-facing frontier so the
     /// leader re-ships the range) is not visible here. A restart may lower it — lazy commit
     /// markers lost in a crash are re-supplied by the leader afterwards.</para>
+    /// <para>"Holds it" means the committed entry itself, so a reader may read this node's rows up
+    /// to the returned id. While a follower's queued write replaces a row of an older term at an
+    /// id (a deposed leader's uncommitted tail), the index stays below that id until the write
+    /// lands. On a follower the value therefore advances when the write that resolved an id
+    /// completes, not when the leader's commit reaches the node. A leader's own rows under the
+    /// index can still be stored as proposed: it commits at the propose quorum and writes its
+    /// commit marker afterwards, over the same entry.</para>
     /// </summary>
     public long GetCommitIndex(int partitionId);
 
