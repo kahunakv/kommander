@@ -79,6 +79,12 @@ public sealed record RandomScenarioReport
     public int LateBroadcastsCommittedFirst { get; init; }
 
     /// <summary>
+    /// Crashes that failed a write waiting on a blocking slow disk. See
+    /// <see cref="RandomScenarioRunner.CrashesDuringWriteReached"/>.
+    /// </summary>
+    public int CrashesDuringWriteReached { get; init; }
+
+    /// <summary>
     /// Answers the run's leadership transfers received, by status. See
     /// <see cref="RandomScenarioRunner.TransferAnswers"/>.
     /// </summary>

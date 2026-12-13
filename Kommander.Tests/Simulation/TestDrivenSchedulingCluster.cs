@@ -254,6 +254,32 @@ public sealed class TestDrivenSchedulingCluster
         return hashes;
     }
 
+    /// <summary>
+    /// A driven cluster refuses a store in blocking latency mode at start.
+    ///
+    /// <para>Under a driver the write-ahead log runs on the driving thread, and only that thread
+    /// moves the clock. A blocking sync write would wait for a clock that nobody can move, so the
+    /// first write of the join would hang the test instead of failing it. The refusal comes before
+    /// any node joins.</para>
+    /// </summary>
+    [Fact]
+    public async Task ABlockingStore_IsRefusedAtStart_WhenTheClusterIsDriven()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => SimulationCluster.StartAsync(
+                DrivenOptions(seed: 4321) with
+                {
+                    WalWriteLatencyMode = SimulatedWriteLatencyMode.Blocking,
+                    WalWriteLatencyMilliseconds = 20,
+                },
+                logger,
+                cancellationToken));
+
+        Assert.Contains("Blocking", error.Message, StringComparison.Ordinal);
+    }
+
     private static SimulationClusterOptions DrivenOptions(ulong seed) =>
         new()
         {

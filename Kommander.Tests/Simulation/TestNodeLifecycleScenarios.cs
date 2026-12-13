@@ -316,6 +316,104 @@ public sealed class TestNodeLifecycleScenarios
         Assert.Equal(0, victim.SimulatedWal.Snapshot().NonDurableEntryCount);
     }
 
+    /// <summary>
+    /// The same crash on a slow disk that keeps the fsync contract: a follower's append waits its
+    /// latency on the simulated clock, and the crash lands while it waits.
+    ///
+    /// <para>What must hold: the crash fails the waiting write and returns without a step, the store
+    /// keeps every entry a sync write stored, the leader still commits with the other follower, and
+    /// the restarted follower catches up. Before the power cut existed, this crash waited forever:
+    /// the manager's dispose joined a WAL thread that waited for a clock nobody moved.</para>
+    ///
+    /// <para>Every call that can wait on the slow disk goes through the cluster, which steps the
+    /// clock for a stalled call. A plain await of the leader would wait for a step that never
+    /// comes.</para>
+    /// </summary>
+    [Fact]
+    public async Task ACrashOnABlockingDisk_FailsTheWaitingWrite_AndKeepsEverySyncedEntry()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+
+        await using SimulationCluster cluster = await SimulationCluster.StartAsync(
+            new SimulationClusterOptions
+            {
+                NodeCount = 3,
+                PartitionCount = 1,
+                Seed = 20261212,
+                WalWriteLatencyMode = SimulatedWriteLatencyMode.Blocking,
+            },
+            logger,
+            cancellationToken);
+
+        ClusterInvariantRunner invariants = new();
+        SimulationNode leader = await LeaderFromViewsAsync(cluster, cancellationToken);
+        SimulationNode victim = cluster.Nodes.First(node => node != leader);
+
+        // Four steps of 50 ms, so the follower's append still waits at several step boundaries.
+        victim.SimulatedWal!.WriteLatencyMilliseconds = 200;
+
+        RaftReplicationResult first = await cluster.DriveAsync(
+            () => leader.Manager.ReplicateLogs(PartitionId, "Greeting", "first"u8.ToArray(), cancellationToken: cancellationToken),
+            cancellationToken);
+
+        Assert.Equal(RaftOperationStatus.Success, first.Status);
+
+        Assert.True(
+            await cluster.RunUntilAsync(
+                async () =>
+                {
+                    await invariants.CheckAsync(cluster, PartitionId, cancellationToken);
+                    return victim.Wal.GetMaxLog(PartitionId) >= first.LogIndex;
+                },
+                stepCount: 100,
+                advanceMilliseconds: 50,
+                cancellationToken),
+            "The slow follower never stored the first entry.");
+
+        Assert.True(victim.SimulatedWal.Counters.SyncWritesWaited > 0, "No sync write waited, so the disk was not slow.");
+
+        Task<RaftReplicationResult> second = leader.Manager.ReplicateLogs(
+            PartitionId, "Greeting", "second"u8.ToArray(), cancellationToken: cancellationToken);
+
+        Assert.True(
+            await cluster.RunUntilAsync(
+                () => Task.FromResult(victim.HasWriteWaitingOnClock),
+                stepCount: 100,
+                advanceMilliseconds: 50,
+                cancellationToken),
+            "The follower's append of the second entry never waited on the disk.");
+
+        HashSet<long> heldBeforeCrash = victim.Wal.ReadLogsRange(PartitionId, 0).Select(log => log.Id).ToHashSet();
+
+        await cluster.CrashNodeAsync(victim, cancellationToken);
+
+        SimulatedWalCounters counters = victim.SimulatedWal.Counters;
+        HashSet<long> heldAfterCrash = victim.Wal.ReadLogsRange(PartitionId, 0).Select(log => log.Id).ToHashSet();
+
+        Assert.True(counters.WritesFailedByCrash > 0, "The crash failed no write, so it did not land inside a wait.");
+        Assert.Subset(heldAfterCrash, heldBeforeCrash);
+
+        Assert.True(
+            await cluster.RunUntilAsync(
+                async () =>
+                {
+                    await invariants.CheckAsync(cluster, PartitionId, cancellationToken);
+                    return second.IsCompleted;
+                },
+                stepCount: 200,
+                advanceMilliseconds: 50,
+                cancellationToken),
+            "The second append did not finish with one follower down.");
+
+        RaftReplicationResult secondResult = await second;
+        Assert.Equal(RaftOperationStatus.Success, secondResult.Status);
+
+        await cluster.RestartNodeAsync(victim, cancellationToken);
+
+        await ConvergeAsync(cluster, invariants, secondResult.LogIndex, cancellationToken);
+        await invariants.CheckConvergedAsync(cluster, PartitionId, cancellationToken);
+    }
+
     // ── Pause and resume ──────────────────────────────────────────────────
 
     /// <summary>
@@ -485,6 +583,37 @@ public sealed class TestNodeLifecycleScenarios
                 advanceMilliseconds: 50,
                 cancellationToken),
             $"The running nodes did not all commit up to {index}.");
+    }
+
+    /// <summary>
+    /// Waits for exactly one leader and returns it, reading every node through the cluster only. A
+    /// direct read of one node does not step the clock, and on a blocking disk that read can wait
+    /// for a step.
+    /// </summary>
+    private static async Task<SimulationNode> LeaderFromViewsAsync(
+        SimulationCluster cluster,
+        CancellationToken cancellationToken)
+    {
+        string? leader = null;
+
+        bool elected = await cluster.RunUntilAsync(
+            async () =>
+            {
+                IReadOnlyList<RaftPartitionView> views =
+                    await cluster.GetPartitionViewsAsync(PartitionId, cancellationToken);
+
+                List<RaftPartitionView> leaders = views.Where(view => view.Role == RaftNodeState.Leader).ToList();
+                leader = leaders.Count == 1 ? leaders[0].Endpoint : null;
+
+                return leader is not null;
+            },
+            stepCount: 300,
+            advanceMilliseconds: 50,
+            cancellationToken);
+
+        Assert.True(elected, "No single leader was elected within the step budget.");
+
+        return cluster.Nodes.Single(node => node.Endpoint == leader);
     }
 
     /// <summary>

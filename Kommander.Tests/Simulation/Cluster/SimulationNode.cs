@@ -152,10 +152,14 @@ public sealed class SimulationNode : IAsyncDisposable
 
         // The simulated store reads the cluster clock, not the process clock: a durability window
         // measured in real time would make a crash land somewhere different on every run, which is
-        // the one thing the whole harness exists to prevent.
+        // the one thing the whole harness exists to prevent. A blocking sync write waits on the same
+        // clock, so it ends when a step moves the clock past its deadline.
         IWAL wal = options.UseSimulatedWal
-            ? new SimulatedWAL(logger, () => clock.LogicalMilliseconds)
-              { WriteLatencyMilliseconds = options.WalWriteLatencyMilliseconds }
+            ? new SimulatedWAL(logger, () => clock.LogicalMilliseconds, clock)
+              {
+                  WriteLatencyMilliseconds = options.WalWriteLatencyMilliseconds,
+                  WriteLatencyMode = options.WalWriteLatencyMode,
+              }
             : new InMemoryWAL(logger);
 
         SimulatedPartitionStateTransfer stateTransfer = new();
@@ -403,6 +407,12 @@ public sealed class SimulationNode : IAsyncDisposable
     /// fsync window is lost, so a run that wrote commit markers on the single-fsync fast path comes
     /// back missing them. Traffic addressed to the node is refused rather than stored, because a
     /// dead process keeps nothing — see <see cref="Transport.SimulatedTransport.MarkDown"/>.</para>
+    ///
+    /// <para>A store in <see cref="SimulatedWriteLatencyMode.Blocking"/> mode loses its power before
+    /// the manager is disposed (<see cref="SimulatedWAL.CutPower"/>). The dispose joins the WAL
+    /// threads, a WAL thread can wait on the clock, and nobody moves the clock during a crash. The
+    /// default mode keeps the old order, so the writes a dispose makes still land, as they did in
+    /// every crash recorded so far.</para>
     /// </summary>
     public void Crash()
     {
@@ -418,6 +428,9 @@ public sealed class SimulationNode : IAsyncDisposable
         transport.FreezeEndpoint(Endpoint);
         transport.MarkDown(Endpoint);
 
+        if (SimulatedWal is { WriteLatencyMode: SimulatedWriteLatencyMode.Blocking })
+            SimulatedWal.CutPower();
+
         Manager.Dispose();
 
         long lostByLyingDisk = SimulatedWal?.ResolutionsLostByLyingDisk ?? 0;
@@ -425,13 +438,31 @@ public sealed class SimulationNode : IAsyncDisposable
         StateTransfer.ReleaseHungExports();
 
         // The model's crash drops exactly the writes no synced write carried. A plain in-memory
-        // store drops nothing, a store with a write latency also drops synced writes, and the
-        // lying-disk fault drops fsynced resolutions; the trace stops at any of them.
+        // store drops nothing, a store with a logical write latency also drops synced writes, and
+        // the lying-disk fault drops fsynced resolutions; the trace stops at any of them. A blocking
+        // latency keeps the contract: a sync write is durable when it returns, so the trace goes on.
         WalTrace?.RecordCrash(breaksFsyncContract:
             SimulatedWal is null
-            || SimulatedWal.WriteLatencyMilliseconds > 0
+            || (SimulatedWal.WriteLatencyMode == SimulatedWriteLatencyMode.Logical
+                && SimulatedWal.WriteLatencyMilliseconds > 0)
             || SimulatedWal.ResolutionsLostByLyingDisk > lostByLyingDisk);
     }
+
+    /// <summary>
+    /// True while this node's store holds a sync write that waits for the simulated clock to reach a
+    /// deadline still ahead of it. Only a step ends such a wait.
+    ///
+    /// <para>The cluster reads this to tell a step barrier that waits on time from one that is only
+    /// slow. In <see cref="SimulatedWriteLatencyMode.Blocking"/> mode an executor that calls the
+    /// store, such as an election that records its vote, waits behind the sync write, and so does a
+    /// drain or a view read queued on that executor.</para>
+    /// </summary>
+    public bool HasWriteWaitingOnClock =>
+        SimulatedWal?.NextWriteDueMilliseconds is { } due && due > clock.LogicalMilliseconds;
+
+    /// <summary>True when this node's store delays sync writes. See <see cref="HasWriteWaitingOnClock"/>.</summary>
+    public bool HasBlockingStore =>
+        SimulatedWal is { WriteLatencyMode: SimulatedWriteLatencyMode.Blocking };
 
     /// <summary>
     /// Rebuilds the node's process over the same disk, ready to be started again.
@@ -585,13 +616,21 @@ public sealed class SimulationNode : IAsyncDisposable
         // scenario turns every shutdown after it into a full timeout.
         SimulatedWal?.ClearFaults();
 
+        // A blocking store loses its power first, for the reason Crash gives: the dispose joins the
+        // WAL threads, and nobody moves the clock a waiting write needs. A graceful leave needs
+        // writes that complete, so this node is disposed outright too.
+        bool blockingStore = HasBlockingStore;
+
+        if (blockingStore)
+            SimulatedWal!.CutPower();
+
         // A driven node is disposed outright rather than asked to leave gracefully. A graceful
         // leave waits for roster changes to commit, and in driven mode nobody is left to drive
         // them: every one of its waits runs to its full timeout. Measured at roughly twelve
         // seconds per node, against a hundred milliseconds for the run it was tearing down.
         // Nothing is lost by skipping it — the whole cluster is being discarded, and graceful
         // leave has its own tests.
-        if (drivenScheduling || SkipGracefulLeave)
+        if (drivenScheduling || SkipGracefulLeave || blockingStore)
         {
             Manager.Dispose();
             ReleaseStore();

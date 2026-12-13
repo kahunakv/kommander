@@ -324,7 +324,8 @@ public sealed class TestRandomScenarioGenerator
                 or RandomScenarioActionKind.TransferLeadership
                 or RandomScenarioActionKind.ReadAtNode
                 or RandomScenarioActionKind.ReadAtCutLeader
-                or RandomScenarioActionKind.RingPartitionWrite)
+                or RandomScenarioActionKind.RingPartitionWrite
+                or RandomScenarioActionKind.CrashDuringWrite)
                 continue;
 
             // FastDisk and FreeDisk arrive as heals, which the age bound also emits, so every kind
@@ -368,6 +369,71 @@ public sealed class TestRandomScenarioGenerator
         Assert.NotEmpty(quiesced);
         Assert.All(late, action => Assert.NotEqual(Observation().Leader, action.Target));
         Assert.All(quiesced, action => Assert.Equal(Observation().Leader, action.Target));
+    }
+
+    /// <summary>
+    /// The options of the blocking slow-disk family change the plan only when they are set.
+    ///
+    /// <para>With the defaults, a plan must not contain a crash inside a write, and it must draw the
+    /// same actions as before the options existed, so the corpus seeds keep their meaning. With
+    /// <c>SlowDiskOnly</c>, every storage fault is a slow disk. With
+    /// <c>CrashDuringWritePercent</c>, some crashes become a crash inside a write, with a latency
+    /// above zero, and each of them is healed by a restart like a plain crash.</para>
+    /// </summary>
+    [Fact]
+    public void TheBlockingSlowDiskOptions_ChangeThePlanOnlyWhenSet()
+    {
+        RandomScenarioGenerator unset = new(new SimulationRandom(20261212), new RandomScenarioOptions());
+        RandomScenarioGenerator explicitDefaults = new(
+            new SimulationRandom(20261212),
+            new RandomScenarioOptions
+            {
+                WalWriteLatencyMode = SimulatedWriteLatencyMode.Logical,
+                SlowDiskOnly = false,
+                CrashDuringWritePercent = 0,
+            });
+        RandomScenarioGenerator weighted = new(
+            new SimulationRandom(20261212),
+            new RandomScenarioOptions
+            {
+                WalWriteLatencyMode = SimulatedWriteLatencyMode.Blocking,
+                SlowDiskOnly = true,
+                StorageFaultWeight = 18,
+                LifecycleFaultWeight = 18,
+                CrashDuringWritePercent = 50,
+            });
+
+        List<RandomScenarioAction> drawn = [];
+
+        for (int index = 0; index < 2_000; index++)
+        {
+            RandomScenarioAction plain = unset.Next(Observation());
+
+            Assert.Equal(plain, explicitDefaults.Next(Observation()));
+            Assert.NotEqual(RandomScenarioActionKind.CrashDuringWrite, plain.Kind);
+
+            drawn.Add(weighted.Next(Observation()));
+        }
+
+        List<RandomScenarioAction> duringWrite = drawn
+            .Where(action => action.Kind == RandomScenarioActionKind.CrashDuringWrite)
+            .ToList();
+
+        Assert.NotEmpty(duringWrite);
+        Assert.Contains(drawn, action => action.Kind == RandomScenarioActionKind.CrashNode);
+        Assert.Contains(drawn, action => action.Kind == RandomScenarioActionKind.SlowDisk);
+        Assert.All(duringWrite, action => Assert.InRange(action.Value, 50, 299));
+        Assert.DoesNotContain(
+            drawn,
+            action => action.Kind is RandomScenarioActionKind.StarveDisk or RandomScenarioActionKind.FailWrites);
+
+        RandomScenarioVocabulary vocabulary = RandomScenarioVocabulary.Instance;
+
+        Assert.All(
+            duringWrite,
+            action => Assert.Equal(
+                vocabulary.FaultKeyOf(action),
+                vocabulary.RepairKeyOf(action with { Kind = RandomScenarioActionKind.RestartNode })));
     }
 
     /// <summary>

@@ -237,6 +237,17 @@ public sealed class SimulationCluster : IAsyncDisposable
         for (int nodeIndex = 0; nodeIndex < options.NodeCount; nodeIndex++)
             cluster.nodes.Add(SimulationNode.Create(nodeIndex, options, clock, transport, logger));
 
+        // Before any node joins: a refused cluster must not leave a half-started one behind.
+        try
+        {
+            cluster.ThrowIfDrivenNodeHasBlockingStore();
+        }
+        catch (InvalidOperationException)
+        {
+            await cluster.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+
         // The transfer stub survives a restart with the node's store, so one installation covers
         // every life of the node.
         foreach (SimulationNode node in cluster.nodes)
@@ -450,8 +461,118 @@ public sealed class SimulationCluster : IAsyncDisposable
     /// </summary>
     private const int StallIdleRounds = 10;
 
+    /// <summary>
+    /// Throws when a driven node has a store in <see cref="SimulatedWriteLatencyMode.Blocking"/>
+    /// mode. Checked at start and at every step, so a scenario that sets the mode during a run is
+    /// refused too. See <see cref="SimulatedWAL.ThrowIfDrivenAndBlocking"/> for why.
+    /// </summary>
+    private void ThrowIfDrivenNodeHasBlockingStore()
+    {
+        foreach (SimulationNode node in nodes)
+            node.SimulatedWal?.ThrowIfDrivenAndBlocking(node.Manager.SchedulingDriver);
+    }
+
+    /// <summary>
+    /// True when any node's store delays its sync writes. The guards against work that waits on the
+    /// clock apply only then, so every run with logical stores steps exactly as it did before them.
+    /// </summary>
+    private bool AnyBlockingStore => nodes.Any(node => node.HasBlockingStore);
+
+    /// <summary>
+    /// Real time a step barrier waits for work that is held by a store write that waits on the clock,
+    /// before it gives up on that work for this step. A barrier that is only slow finishes in
+    /// microseconds, so the grace costs a healthy step nothing.
+    /// </summary>
+    private static readonly TimeSpan ClockWaitGrace = TimeSpan.FromMilliseconds(10);
+
+    /// <summary>
+    /// Waits for <paramref name="task"/>, and gives up when it is still running after
+    /// <see cref="ClockWaitGrace"/> while <paramref name="node"/>'s store holds a write that waits on
+    /// the clock. Returns true when the task finished.
+    ///
+    /// <para><b>Why a step barrier cannot simply wait.</b> In
+    /// <see cref="SimulatedWriteLatencyMode.Blocking"/> mode an executor that calls the store waits
+    /// behind the sync write at the head of the disk queue, and that write ends only when the clock
+    /// moves. The clock moves at the start of the next step. A barrier that waited for the executor
+    /// inside this step would wait forever. So the barrier leaves that work in flight, and the next
+    /// step's barrier meets it again.</para>
+    ///
+    /// <para>A task left in flight can fault later, when a crash disposes its node. That fault is
+    /// observed here, so it never surfaces as an unobserved task exception in an unrelated
+    /// test.</para>
+    /// </summary>
+    private static async Task<bool> AwaitUnlessHeldByClockAsync(
+        SimulationNode node,
+        Task task,
+        CancellationToken cancellationToken)
+    {
+        DateTime? heldSince = null;
+
+        while (!task.IsCompleted)
+        {
+            await Task.WhenAny(task, Task.Delay(1, cancellationToken)).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (task.IsCompleted)
+                break;
+
+            if (!node.HasWriteWaitingOnClock)
+            {
+                heldSince = null;
+                continue;
+            }
+
+            heldSince ??= DateTime.UtcNow;
+
+            if (DateTime.UtcNow - heldSince.Value < ClockWaitGrace)
+                continue;
+
+            _ = task.ContinueWith(
+                static finished => _ = finished.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+
+            return false;
+        }
+
+        await task.ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>
+    /// Membership refreshes a step left in flight because a blocking store held them, one per node.
+    /// A node with one in flight starts no second one until it ends.
+    /// </summary>
+    private readonly Dictionary<SimulationNode, Task> heldUpdateNodes = [];
+
+    /// <summary>
+    /// Runs one node's membership refresh in a run with a blocking store. The refresh can wait on a
+    /// partition operation that waits on the store, so it is left in flight when the store holds it
+    /// (see <see cref="AwaitUnlessHeldByClockAsync"/>), and the node starts no second refresh until
+    /// that one ends. Production has the same shape: the timer starts a refresh and does not wait
+    /// for it.
+    /// </summary>
+    private async Task RefreshUnlessHeldByClockAsync(SimulationNode node, CancellationToken cancellationToken)
+    {
+        if (heldUpdateNodes.TryGetValue(node, out Task? held))
+        {
+            if (!held.IsCompleted)
+                return;
+
+            heldUpdateNodes.Remove(node);
+        }
+
+        Task refresh = node.TickUpdateNodesAsync();
+
+        if (!await AwaitUnlessHeldByClockAsync(node, refresh, cancellationToken).ConfigureAwait(false))
+            heldUpdateNodes[node] = refresh;
+    }
+
     private async Task StepCoreAsync(long advanceMilliseconds, bool deliverMessages, CancellationToken cancellationToken)
     {
+        ThrowIfDrivenNodeHasBlockingStore();
+
         if (advanceMilliseconds > 0)
             Clock.AdvanceBy(advanceMilliseconds);
 
@@ -462,12 +583,16 @@ public sealed class SimulationCluster : IAsyncDisposable
         {
             nextUpdateNodesAtMilliseconds = Clock.LogicalMilliseconds + Options.UpdateNodesIntervalMs;
 
+            bool blocking = AnyBlockingStore;
+
             foreach (SimulationNode node in nodes)
             {
                 if (Options.DrivenScheduling)
                     pendingUpdateNodes.Add(node.BeginTickUpdateNodes());
-                else
+                else if (!blocking)
                     await node.TickUpdateNodesAsync().ConfigureAwait(false);
+                else
+                    await RefreshUnlessHeldByClockAsync(node, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -764,6 +889,13 @@ public sealed class SimulationCluster : IAsyncDisposable
     /// <para>Before this existed, such an await cost ten real seconds of the quorum wait, because
     /// that wait measured real time. Now the wait measures simulated time and costs a few hundred
     /// cheap steps.</para>
+    ///
+    /// <para><b>One exception to "only when nobody else is stepping".</b> A store in
+    /// <see cref="SimulatedWriteLatencyMode.Blocking"/> mode can hold an executor until the clock
+    /// moves, and every read queued on that executor waits with it. A scenario that reads between
+    /// two of its own steps, such as the check of a <see cref="RunUntilAsync"/>, then waits for a
+    /// step that only it can run. So when a store write waits on the clock and no step is running
+    /// right now, this steps even while a stepper is active.</para>
     /// </summary>
     private async Task AwaitWhileSteppingAsync(Task task, CancellationToken cancellationToken)
     {
@@ -779,7 +911,12 @@ public sealed class SimulationCluster : IAsyncDisposable
 
             await Task.WhenAny(task, Task.Delay(wait, cancellationToken)).ConfigureAwait(false);
 
-            if (task.IsCompleted || Volatile.Read(ref activeSteppers) > 0)
+            if (task.IsCompleted)
+                continue;
+
+            bool heldByClock = stepGate.CurrentCount > 0 && nodes.Any(node => node.HasWriteWaitingOnClock);
+
+            if (Volatile.Read(ref activeSteppers) > 0 && !heldByClock)
                 continue;
 
             if (++steps > MaxStallSteps)
@@ -857,11 +994,27 @@ public sealed class SimulationCluster : IAsyncDisposable
         }
     }
 
-    /// <summary>Waits for every node's partition executors to drain, in node order.</summary>
+    /// <summary>
+    /// Waits for every node's partition executors to drain, in node order.
+    ///
+    /// <para>With a blocking store, a node whose drain is held by a write that waits on the clock is
+    /// left in flight for this step. See <see cref="AwaitUnlessHeldByClockAsync"/>.</para>
+    /// </summary>
     private async Task DrainNodesAsync(CancellationToken cancellationToken)
     {
+        if (!AnyBlockingStore)
+        {
+            foreach (SimulationNode node in nodes)
+                await node.DrainAsync(cancellationToken).ConfigureAwait(false);
+
+            return;
+        }
+
         foreach (SimulationNode node in nodes)
-            await node.DrainAsync(cancellationToken).ConfigureAwait(false);
+        {
+            await AwaitUnlessHeldByClockAsync(node, node.DrainAsync(cancellationToken), cancellationToken)
+                .ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -929,6 +1082,11 @@ public sealed class SimulationCluster : IAsyncDisposable
 
         await DriveUntilAsync(() => reads.All(read => read.IsCompleted), cancellationToken)
             .ConfigureAwait(false);
+
+        // Threaded mode with a blocking store: a read can wait behind an executor that the store
+        // holds until the clock moves. See AwaitWhileSteppingAsync.
+        if (!Options.DrivenScheduling && AnyBlockingStore)
+            await AwaitWhileSteppingAsync(Task.WhenAll(reads), cancellationToken).ConfigureAwait(false);
 
         List<RaftPartitionView> views = [];
 

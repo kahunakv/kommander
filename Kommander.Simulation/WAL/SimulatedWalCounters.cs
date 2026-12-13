@@ -50,4 +50,24 @@ public sealed record SimulatedWalCounters
 
     /// <summary>Metadata keys a crash reverted or removed, summed over every crash.</summary>
     public long MetadataKeysLostOnCrash { get; init; }
+
+    /// <summary>
+    /// Sync writes that waited their latency on the simulated clock and then applied. Only
+    /// <see cref="SimulatedWriteLatencyMode.Blocking"/> mode waits, so this is zero in the default
+    /// mode. A blocking run that reports zero here never had a slow disk.
+    /// </summary>
+    public long SyncWritesWaited { get; init; }
+
+    /// <summary>
+    /// Simulated milliseconds the counted sync writes waited, summed. Each wait ends when the harness
+    /// moves the clock past its deadline, so a wait can run longer than the latency, never shorter.
+    /// </summary>
+    public long SimulatedWaitMilliseconds { get; init; }
+
+    /// <summary>
+    /// Mutations that a crash failed with <c>Errored</c>: each one that waited in the disk queue
+    /// when the crash or its power cut came, and each one that arrived between the power cut and the
+    /// crash. None of them stored anything.
+    /// </summary>
+    public long WritesFailedByCrash { get; init; }
 }

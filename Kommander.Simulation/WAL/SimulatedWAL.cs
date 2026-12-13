@@ -1,4 +1,5 @@
 using Kommander.Data;
+using Kommander.Scheduling;
 using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
@@ -23,11 +24,24 @@ namespace Kommander.Simulation.WAL;
 /// <see cref="IWAL.Write(List{ValueTuple{int, List{RaftLog}}}, bool)"/> promises, and losing the
 /// last vote to it is a case the interface explicitly warns about.</para>
 ///
-/// <para><b>Latency is logical, not blocking.</b> A write returns immediately however large the
-/// latency. This is deliberate. In driven mode the write-ahead log executes inline on the driving
-/// thread, so a write that blocked would park the only thread able to release it. Latency therefore
-/// changes what a crash loses, never when a caller resumes — which is the property the fault is for
-/// and the one a driver can survive.</para>
+/// <para><b>Two latency modes.</b> <see cref="WriteLatencyMode"/> decides what
+/// <see cref="WriteLatencyMilliseconds"/> does to a sync write.</para>
+///
+/// <list type="bullet">
+///   <item><see cref="SimulatedWriteLatencyMode.Logical"/>, the default: the write returns at once,
+///   and the latency only widens the window a crash can take. That is a disk that acknowledged an
+///   fsync and then lost the write, so a crash in the window breaks the fsync contract on purpose.
+///   It stays the default because it is the only mode a scheduling driver can run: in driven mode
+///   the write-ahead log executes inline on the driving thread, and a write that blocked would park
+///   the only thread able to release it.</item>
+///   <item><see cref="SimulatedWriteLatencyMode.Blocking"/>: the write waits the latency on the
+///   simulated clock, then applies, and is durable when it returns. That is a slow disk that keeps
+///   the contract, the common production fault. Every mutation goes through one disk queue in
+///   arrival order, so a write behind a waiting sync write waits too, and reads see only what
+///   applied. The wait releases the lock below, so a crash can run during it; the crash fails each
+///   waiting write with <see cref="RaftOperationStatus.Errored"/> and does not wait for the
+///   latency. Threaded scheduling only.</item>
+/// </list>
 ///
 /// <para><b>Deletion is durable.</b> Truncation, compaction and partition deletion take effect
 /// immediately and no crash undoes them. A store that could resurrect a truncated entry would be a
@@ -44,6 +58,41 @@ public sealed class SimulatedWAL : IWAL
     private readonly object gate = new();
     private readonly Func<long> nowMilliseconds;
     private readonly ILogger<IRaft> logger;
+
+    /// <summary>
+    /// The clock a blocking sync write waits on, or null when the store was built without one. Only
+    /// <see cref="SimulatedWriteLatencyMode.Blocking"/> needs it.
+    /// </summary>
+    private readonly IMonotonicTickSource? tickSource;
+
+    private SimulatedWriteLatencyMode writeLatencyMode;
+
+    // ── The disk queue of blocking mode ──
+    //
+    // A ticket orders the mutations: each takes the next ticket, and only the mutation whose ticket
+    // is being served may touch the store. The power epoch fences a crash: a mutation that started
+    // in an older epoch fails when it wakes, and leaves the queue to the new epoch untouched.
+
+    /// <summary>The ticket the next mutation takes.</summary>
+    private long nextTicket;
+
+    /// <summary>The ticket of the mutation at the head of the disk queue.</summary>
+    private long servingTicket;
+
+    /// <summary>Raised by every crash, power cut and store disposal. See the comment above.</summary>
+    private long powerEpoch;
+
+    /// <summary>True from <see cref="CutPower"/> until the <see cref="Crash"/> that follows it.</summary>
+    private bool powerCut;
+
+    /// <summary>Cancels the latency wait of the current epoch. Replaced when the epoch changes.</summary>
+    private CancellationTokenSource powerSource = new();
+
+    /// <summary>
+    /// Simulated time at which the sync write at the head of the queue stops waiting, or null when
+    /// no write waits on the clock.
+    /// </summary>
+    private long? headDueMilliseconds;
 
     /// <summary>
     /// The real store. Replaced wholesale by a crash, which is why it is not readonly. Typed as the
@@ -145,9 +194,13 @@ public sealed class SimulatedWAL : IWAL
     private long crashes;
     private long entriesLostOnCrash;
     private long metadataKeysLostOnCrash;
+    private long syncWritesWaited;
+    private long simulatedWaitMilliseconds;
+    private long writesFailedByCrash;
 
     /// <summary>
-    /// Builds a store over a fresh inner log.
+    /// Builds a store over a fresh inner log, with no clock to wait on. Such a store runs only in
+    /// <see cref="SimulatedWriteLatencyMode.Logical"/> mode.
     /// </summary>
     /// <param name="logger">Passed to the inner store.</param>
     /// <param name="nowMilliseconds">
@@ -163,11 +216,139 @@ public sealed class SimulatedWAL : IWAL
     }
 
     /// <summary>
-    /// Simulated milliseconds between a sync write and its durability. Zero, the default, makes the
-    /// store behave like the inner one for every sync write: nothing is ever inside the window.
-    /// Raise it to model a slow disk, which widens what a crash can take.
+    /// Builds a store over a fresh inner log that can also run in
+    /// <see cref="SimulatedWriteLatencyMode.Blocking"/> mode.
+    /// </summary>
+    /// <param name="logger">Passed to the inner store.</param>
+    /// <param name="nowMilliseconds">Reads simulated time. See the other constructor.</param>
+    /// <param name="tickSource">
+    /// The clock a blocking sync write waits on, through
+    /// <see cref="IMonotonicTickSource.DelayAsync"/>. Supply the same clock that
+    /// <paramref name="nowMilliseconds"/> reads, so that a wait ends when the harness moves that
+    /// clock past its deadline and at no other moment.
+    /// </param>
+    public SimulatedWAL(ILogger<IRaft> logger, Func<long> nowMilliseconds, IMonotonicTickSource tickSource)
+        : this(logger, nowMilliseconds)
+    {
+        ArgumentNullException.ThrowIfNull(tickSource);
+        this.tickSource = tickSource;
+    }
+
+    /// <summary>
+    /// Simulated milliseconds a sync write takes to become durable. Zero, the default, makes the
+    /// store behave like the inner one for every sync write: nothing is ever inside the window, and
+    /// no write waits. Raise it to model a slow disk. <see cref="WriteLatencyMode"/> decides whether
+    /// the latency widens what a crash can take, or delays the write.
     /// </summary>
     public long WriteLatencyMilliseconds { get; set; }
+
+    /// <summary>
+    /// What <see cref="WriteLatencyMilliseconds"/> does to a sync write. See
+    /// <see cref="SimulatedWriteLatencyMode"/> and the class remarks.
+    ///
+    /// <para>Change it between runs, or while no write waits. A write already in the disk queue
+    /// finishes under the mode it entered with, so a switch to <c>Logical</c> lets later writes pass
+    /// the ones still queued.</para>
+    /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// When the value is <c>Blocking</c> and the store was built without a tick source.
+    /// </exception>
+    public SimulatedWriteLatencyMode WriteLatencyMode
+    {
+        get
+        {
+            lock (gate)
+                return writeLatencyMode;
+        }
+        set
+        {
+            if (value == SimulatedWriteLatencyMode.Blocking && tickSource is null)
+                throw new InvalidOperationException(
+                    "Blocking write latency waits on simulated time, and this store has no tick source. " +
+                    "Build it with the constructor that takes an IMonotonicTickSource.");
+
+            lock (gate)
+                writeLatencyMode = value;
+        }
+    }
+
+    /// <summary>
+    /// Throws when <paramref name="driver"/> drives the node that uses this store and the store is in
+    /// <see cref="SimulatedWriteLatencyMode.Blocking"/> mode.
+    ///
+    /// <para><b>Why a harness must call it.</b> Under a driver the write-ahead log runs inline on the
+    /// driving thread (<see cref="IRaftSchedulingDriver.PumpWriteAheadLog"/>), and only that thread
+    /// moves the clock. A blocking sync write would wait for a clock that nobody can move. The store
+    /// cannot see the driver, so the harness that owns both checks them together: at start, and
+    /// again whenever it sets the mode.</para>
+    /// </summary>
+    /// <exception cref="InvalidOperationException">When the node is driven and the mode is blocking.</exception>
+    public void ThrowIfDrivenAndBlocking(IRaftSchedulingDriver driver)
+    {
+        ArgumentNullException.ThrowIfNull(driver);
+
+        if (driver.IsDriven && WriteLatencyMode == SimulatedWriteLatencyMode.Blocking)
+            throw new InvalidOperationException(
+                "A driven node cannot use a SimulatedWAL in Blocking latency mode: the write runs on the " +
+                "driving thread, which is the only thread that moves the clock it waits on. Use threaded " +
+                "scheduling, or Logical mode.");
+    }
+
+    /// <summary>
+    /// Mutations that entered the disk queue of <see cref="SimulatedWriteLatencyMode.Blocking"/> mode
+    /// and have not returned: the one at the head and every one waiting behind it. Always zero in
+    /// <see cref="SimulatedWriteLatencyMode.Logical"/> mode.
+    /// </summary>
+    public long PendingDiskWrites
+    {
+        get
+        {
+            lock (gate)
+                return nextTicket - servingTicket;
+        }
+    }
+
+    /// <summary>
+    /// The simulated time at which the sync write at the head of the disk queue stops waiting, or
+    /// null when no write waits on the clock.
+    ///
+    /// <para>A harness reads this to tell work that waits on time from work that is only slow. A
+    /// node whose executor called into the store behind such a write cannot finish its step until
+    /// the clock moves past this value, so a step barrier must not wait for it.</para>
+    /// </summary>
+    public long? NextWriteDueMilliseconds
+    {
+        get
+        {
+            lock (gate)
+                return headDueMilliseconds;
+        }
+    }
+
+    /// <summary>
+    /// The first half of a crash: the power goes. Each mutation that waits in the disk queue fails
+    /// with <see cref="RaftOperationStatus.Errored"/> and stores nothing, and each mutation that
+    /// arrives later fails at once, until <see cref="Crash"/> brings the store back. Reads still
+    /// answer.
+    ///
+    /// <para><b>Why a harness calls this before it disposes the node.</b> Disposing a
+    /// <see cref="RaftManager"/> drains its executors and joins its WAL threads. In
+    /// <see cref="SimulatedWriteLatencyMode.Blocking"/> mode a WAL thread can wait on the simulated
+    /// clock, and nobody moves the clock during a crash, so the dispose would wait forever. After the
+    /// power cut no write waits. A dead process writes nothing anyway, so the writes the dispose
+    /// still makes are lost, as they would be.</para>
+    ///
+    /// <para><see cref="Crash"/> fails the waiting writes itself, so a caller that crashes the store
+    /// directly need not call this first.</para>
+    /// </summary>
+    public void CutPower()
+    {
+        lock (gate)
+        {
+            powerCut = true;
+            ReleaseWaitingWritesLocked();
+        }
+    }
 
     // ── Fault injection ───────────────────────────────────────────────────
 
@@ -267,11 +448,21 @@ public sealed class SimulatedWAL : IWAL
     /// sees the store a restarted process would open. Entries written but not yet fsynced revert to
     /// their last durable version, or disappear when they had none. Deletions already applied stay
     /// applied.</para>
+    ///
+    /// <para>In <see cref="SimulatedWriteLatencyMode.Blocking"/> mode a mutation can still wait in
+    /// the disk queue. The crash fails each one with <see cref="RaftOperationStatus.Errored"/>, and
+    /// none of them stores anything: the crash does not wait for a latency to pass. A sync write that
+    /// already returned <see cref="RaftOperationStatus.Success"/> applied and became durable before it
+    /// returned, so no crash takes it. The store takes writes again when this returns, which also
+    /// ends a <see cref="CutPower"/>.</para>
     /// </summary>
     public void Crash()
     {
         lock (gate)
         {
+            ReleaseWaitingWritesLocked();
+            powerCut = false;
+
             AdvanceDurability(nowMilliseconds());
 
             Dictionary<int, List<RaftLog>> image = new();
@@ -571,7 +762,7 @@ public sealed class SimulatedWAL : IWAL
     /// <inheritdoc />
     public RaftOperationStatus Write(List<(int, List<RaftLog>)> logs, bool sync)
     {
-        lock (gate)
+        return ThroughDisk(sync, RaftOperationStatus.Errored, () =>
         {
             long now = nowMilliseconds();
             AdvanceDurability(now);
@@ -632,7 +823,7 @@ public sealed class SimulatedWAL : IWAL
             }
 
             return status;
-        }
+        });
     }
 
     /// <inheritdoc />
@@ -645,7 +836,9 @@ public sealed class SimulatedWAL : IWAL
     /// <inheritdoc />
     public bool SetMetaData(string key, string value)
     {
-        lock (gate)
+        // No fsync of its own: the interface documents metadata as riding the backend's fsync
+        // cadence. In blocking mode it still waits its turn in the disk queue.
+        return ThroughDisk(fsync: false, refused: false, () =>
         {
             AdvanceDurability(nowMilliseconds());
 
@@ -659,7 +852,7 @@ public sealed class SimulatedWAL : IWAL
             ridingMetadata.Add(key);
             metadataWrites++;
             return true;
-        }
+        });
     }
 
     /// <inheritdoc />
@@ -669,7 +862,7 @@ public sealed class SimulatedWAL : IWAL
         int compactNumberEntries,
         int? maxTotalEntries = null)
     {
-        lock (gate)
+        return ThroughDisk(fsync: false, refused: (RaftOperationStatus.Errored, 0), () =>
         {
             AdvanceDurability(nowMilliseconds());
 
@@ -720,13 +913,13 @@ public sealed class SimulatedWAL : IWAL
             }
 
             return (status, removed);
-        }
+        });
     }
 
     /// <inheritdoc />
     public RaftOperationStatus DeletePartitionWAL(int partitionId)
     {
-        lock (gate)
+        return ThroughDisk(fsync: false, refused: RaftOperationStatus.Errored, () =>
         {
             RaftOperationStatus status = inner.DeletePartitionWAL(partitionId);
 
@@ -745,13 +938,13 @@ public sealed class SimulatedWAL : IWAL
             }
 
             return status;
-        }
+        });
     }
 
     /// <inheritdoc />
     public RaftOperationStatus TruncateLogsAfter(int partitionId, long afterLogId)
     {
-        lock (gate)
+        return ThroughDisk(fsync: false, refused: RaftOperationStatus.Errored, () =>
         {
             AdvanceDurability(nowMilliseconds());
 
@@ -764,13 +957,13 @@ public sealed class SimulatedWAL : IWAL
             }
 
             return status;
-        }
+        });
     }
 
     /// <inheritdoc />
     public RaftOperationStatus TruncateProposedLogsAfter(int partitionId, long afterLogId)
     {
-        lock (gate)
+        return ThroughDisk(fsync: false, refused: RaftOperationStatus.Errored, () =>
         {
             AdvanceDurability(nowMilliseconds());
 
@@ -783,33 +976,42 @@ public sealed class SimulatedWAL : IWAL
             }
 
             return status;
-        }
+        });
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    /// The interface's truncation that also answers the max id after it.
+    ///
+    /// <para>A refused call answers the max id the store holds now, because the truncation did not
+    /// happen. The repair caller reads the max whatever the status, so a placeholder value there
+    /// would move the caller's frontier to an id the log does not end at.</para>
+    /// </summary>
     public (RaftOperationStatus Status, long MaxLogId) TruncateLogsAfterAndGetMax(int partitionId, long afterLogId)
     {
-        lock (gate)
-        {
-            AdvanceDurability(nowMilliseconds());
-
-            (RaftOperationStatus status, long maxLogId) = inner.TruncateLogsAfterAndGetMax(partitionId, afterLogId);
-
-            if (status == RaftOperationStatus.Success)
+        return ThroughDisk(
+            fsync: false,
+            refused: () => (RaftOperationStatus.Errored, inner.GetMaxLog(partitionId)),
+            () =>
             {
-                truncations++;
-                DropVanishedTracking(partitionId);
-            }
+                AdvanceDurability(nowMilliseconds());
 
-            return (status, maxLogId);
-        }
+                (RaftOperationStatus status, long maxLogId) = inner.TruncateLogsAfterAndGetMax(partitionId, afterLogId);
+
+                if (status == RaftOperationStatus.Success)
+                {
+                    truncations++;
+                    DropVanishedTracking(partitionId);
+                }
+
+                return (status, maxLogId);
+            });
     }
 
     /// <inheritdoc />
     public (RaftOperationStatus Status, bool SuffixTruncated) InstallSnapshotBoundary(
         int partitionId, long snapshotIndex, long lastIncludedTerm, bool sync)
     {
-        lock (gate)
+        return ThroughDisk(sync, refused: (RaftOperationStatus.Errored, false), () =>
         {
             long now = nowMilliseconds();
             AdvanceDurability(now);
@@ -850,7 +1052,7 @@ public sealed class SimulatedWAL : IWAL
             }
 
             return (status, suffixTruncated);
-        }
+        });
     }
 
     // ── Read paths ────────────────────────────────────────────────────────
@@ -994,7 +1196,12 @@ public sealed class SimulatedWAL : IWAL
         // Intentionally empty. See the summary.
     }
 
-    /// <summary>Really releases the store. Called by the harness at teardown, by nothing else.</summary>
+    /// <summary>
+    /// Really releases the store. Called by the harness at teardown, by nothing else. A mutation that
+    /// still waits in the disk queue fails, and so does each later one in
+    /// <see cref="SimulatedWriteLatencyMode.Blocking"/> mode, so no thread outlives the store in a
+    /// wait.
+    /// </summary>
     public void DisposeStore()
     {
         lock (gate)
@@ -1003,8 +1210,145 @@ public sealed class SimulatedWAL : IWAL
                 return;
 
             disposed = true;
+            ReleaseWaitingWritesLocked();
             inner.Dispose();
         }
+    }
+
+    // ── The disk queue ────────────────────────────────────────────────────
+
+    /// <inheritdoc cref="ThroughDisk{TResult}(bool, Func{TResult}, Func{TResult})"/>
+    private TResult ThroughDisk<TResult>(bool fsync, TResult refused, Func<TResult> apply) =>
+        ThroughDisk(fsync, () => refused, apply);
+
+    /// <summary>
+    /// Runs one mutation through the disk, and answers <paramref name="refused"/> when the power is
+    /// off or a crash fails the mutation. <paramref name="apply"/> and <paramref name="refused"/> run
+    /// under <see cref="gate"/>.
+    ///
+    /// <para><b>Logical mode</b> is the store as it always was: the mutation applies at once, under
+    /// the lock, and any latency only widens the fsync window.</para>
+    ///
+    /// <para><b>Blocking mode</b> keeps these rules:</para>
+    /// <list type="number">
+    ///   <item>One mutation at a time, in the order the mutations took their tickets. A mutation that
+    ///   arrives while another waits waits behind it, so reads never see a later write before an
+    ///   earlier one.</item>
+    ///   <item>A mutation that asks for its own fsync (<paramref name="fsync"/>) waits
+    ///   <see cref="WriteLatencyMilliseconds"/> on the tick source at the head of the queue, then
+    ///   applies. Its fsync window is zero, so it is durable when it returns, and so is every write
+    ///   that rode on it. Any other mutation has no wait of its own.</item>
+    ///   <item>The wait releases <see cref="gate"/>, so reads, a <see cref="Snapshot"/> and a crash
+    ///   run during it. Only the wait does: the mutation applies under the lock, so a crash sees it
+    ///   either whole or not at all.</item>
+    ///   <item>A crash, a power cut or a disposal raises the power epoch and cancels the wait. Each
+    ///   mutation of the old epoch then fails without touching the store or the queue, which already
+    ///   belong to the new epoch.</item>
+    /// </list>
+    /// </summary>
+    private TResult ThroughDisk<TResult>(bool fsync, Func<TResult> refused, Func<TResult> apply)
+    {
+        lock (gate)
+        {
+            if (powerCut)
+            {
+                writesFailedByCrash++;
+                return refused();
+            }
+
+            if (writeLatencyMode == SimulatedWriteLatencyMode.Logical)
+                return apply();
+
+            if (disposed)
+                return refused();
+
+            long epoch = powerEpoch;
+            long ticket = nextTicket++;
+
+            try
+            {
+                while (ticket != servingTicket)
+                {
+                    Monitor.Wait(gate);
+
+                    if (epoch != powerEpoch)
+                    {
+                        writesFailedByCrash++;
+                        return refused();
+                    }
+                }
+
+                long latency = WriteLatencyMilliseconds;
+
+                if (fsync && latency > 0)
+                {
+                    long startedAt = nowMilliseconds();
+
+                    // Started under the lock, so a crash that takes the lock next cancels a wait that
+                    // is already registered, never one about to be.
+                    Task wait = tickSource!.DelayAsync(TimeSpan.FromMilliseconds(latency), powerSource.Token);
+                    headDueMilliseconds = startedAt + latency;
+
+                    Monitor.Exit(gate);
+
+                    try
+                    {
+                        wait.Wait();
+                    }
+                    catch (AggregateException)
+                    {
+                        // Cancelled by a crash. The epoch check below decides what that means.
+                    }
+                    finally
+                    {
+                        Monitor.Enter(gate);
+                    }
+
+                    if (epoch != powerEpoch)
+                    {
+                        writesFailedByCrash++;
+                        return refused();
+                    }
+
+                    headDueMilliseconds = null;
+                    syncWritesWaited++;
+                    simulatedWaitMilliseconds += nowMilliseconds() - startedAt;
+                }
+
+                return apply();
+            }
+            finally
+            {
+                // A mutation of an older epoch leaves the queue alone: the crash reset it, and the
+                // new epoch's mutations own it now.
+                if (epoch == powerEpoch)
+                {
+                    servingTicket++;
+                    Monitor.PulseAll(gate);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Fails every mutation that waits in the disk queue: raises the power epoch, cancels the latency
+    /// wait, resets the queue and wakes every waiter, which then sees the new epoch and fails.
+    /// Called under <see cref="gate"/> by a crash, a power cut and a disposal.
+    /// </summary>
+    private void ReleaseWaitingWritesLocked()
+    {
+        powerEpoch++;
+        nextTicket = 0;
+        servingTicket = 0;
+        headDueMilliseconds = null;
+
+        // The source is left for the collector rather than disposed: a waiter of the old epoch may
+        // still hold its token, and only this cancel matters to it.
+        CancellationTokenSource cancelled = powerSource;
+        powerSource = new CancellationTokenSource();
+        cancelled.Cancel();
+
+        Monitor.PulseAll(gate);
     }
 
     // ── Durability bookkeeping ────────────────────────────────────────────
@@ -1033,9 +1377,14 @@ public sealed class SimulatedWAL : IWAL
     /// Schedules the fsync that makes <paramref name="logIds"/> durable, and sweeps every write that
     /// was waiting for a carrier into it. That sweep is the single-fsync contract: a sync-off batch
     /// is durable once some later durable write on its partition lands.
+    ///
+    /// <para>In <see cref="SimulatedWriteLatencyMode.Blocking"/> mode the window is zero: the write
+    /// already waited its latency in the disk queue, so it is durable now.</para>
     /// </summary>
     private void ScheduleFsync(long now, int partitionId, List<long> logIds)
     {
+        long window = writeLatencyMode == SimulatedWriteLatencyMode.Blocking ? 0 : WriteLatencyMilliseconds;
+
         List<long> ids = new(logIds);
 
         if (ridingEntries.TryGetValue(partitionId, out HashSet<long>? waiting) && waiting.Count > 0)
@@ -1047,7 +1396,7 @@ public sealed class SimulatedWAL : IWAL
         List<string> keys = ridingMetadata.ToList();
         ridingMetadata.Clear();
 
-        inFlight.Add(new PendingFsync(now + WriteLatencyMilliseconds, partitionId, ids, keys));
+        inFlight.Add(new PendingFsync(now + window, partitionId, ids, keys));
     }
 
     /// <summary>Marks ids as written without an fsync of their own, awaiting a carrier.</summary>
@@ -1156,6 +1505,9 @@ public sealed class SimulatedWAL : IWAL
         Crashes = crashes,
         EntriesLostOnCrash = entriesLostOnCrash,
         MetadataKeysLostOnCrash = metadataKeysLostOnCrash,
+        SyncWritesWaited = syncWritesWaited,
+        SimulatedWaitMilliseconds = simulatedWaitMilliseconds,
+        WritesFailedByCrash = writesFailedByCrash,
     };
 
     /// <summary>

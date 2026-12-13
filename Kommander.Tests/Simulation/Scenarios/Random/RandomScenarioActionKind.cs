@@ -272,4 +272,22 @@ public enum RandomScenarioActionKind
     /// needed.</para>
     /// </summary>
     RingPartitionWrite,
+
+    /// <summary>
+    /// Slow one node's disk down to <c>Value</c> milliseconds, write one entry at the leader, and
+    /// crash the node while one of its sync writes waits on the disk. <c>Target</c> is the node,
+    /// leader or follower. Its heal is the restart of an ordinary crash.
+    ///
+    /// <para><b>Why an action of its own.</b> The state is a crash inside a blocking sync write
+    /// (<see cref="SimulatedWriteLatencyMode.Blocking"/>): a write the node never acknowledged,
+    /// which the crash fails. A slow disk and a crash drawn apart almost never meet there, because a
+    /// step barrier lets the write finish before the next action. On the leader the state is a
+    /// commit at quorum whose own copy never reached the disk; on a follower it is an append that
+    /// never answered. In the logical mode the crash only widens what is lost, so the action means
+    /// most in the blocking families.</para>
+    ///
+    /// <para>The latency goes back to its old value after the crash, so the action leaves no slow
+    /// disk behind it.</para>
+    /// </summary>
+    CrashDuringWrite,
 }

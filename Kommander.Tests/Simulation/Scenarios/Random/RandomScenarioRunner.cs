@@ -185,6 +185,7 @@ public sealed class RandomScenarioRunner
             Metrics = Metrics,
             QuiescedOutagesReached = QuiescedOutagesReached,
             LateBroadcastsCommittedFirst = LateBroadcastsCommittedFirst,
+            CrashesDuringWriteReached = CrashesDuringWriteReached,
             TransferAnswers = new Dictionary<RaftOperationStatus, int>(transferAnswers),
             CutLeaderReadsReached = CutLeaderReadsReached,
             CutLeaderReadsServed = CutLeaderReadsServed,
@@ -678,6 +679,12 @@ public sealed class RandomScenarioRunner
         if (resolved.Kind == RandomScenarioActionKind.LateBroadcast && resolved.Target is not null)
         {
             await RunLateBroadcastAsync(resolved.Target, cancellationToken).ConfigureAwait(false);
+            return resolved;
+        }
+
+        if (resolved.Kind == RandomScenarioActionKind.CrashDuringWrite && resolved.Target is not null)
+        {
+            await RunCrashDuringWriteAsync(resolved.Target, resolved.Value, cancellationToken).ConfigureAwait(false);
             return resolved;
         }
 
@@ -1265,6 +1272,96 @@ public sealed class RandomScenarioRunner
     /// exists for; a family where this stays at zero never reached it.
     /// </summary>
     public int LateBroadcastsCommittedFirst { get; private set; }
+
+    /// <summary>
+    /// Crashes of <see cref="RandomScenarioActionKind.CrashDuringWrite"/> that failed at least one
+    /// write which waited on a blocking slow disk. The state the action exists for; a blocking
+    /// family where this stays at zero never crashed a node inside a write.
+    /// </summary>
+    public int CrashesDuringWriteReached { get; private set; }
+
+    /// <summary>
+    /// Slows the target's disk, writes one entry at the leader, and crashes the target as soon as
+    /// one of its sync writes waits on the disk. See <see cref="RandomScenarioActionKind.CrashDuringWrite"/>.
+    ///
+    /// <para><b>The crash always happens.</b> A plan records the crash and the generator queued its
+    /// restart, so the action crashes the target also when no write waited within the budget. Only
+    /// <see cref="CrashesDuringWriteReached"/> tells the two cases apart.</para>
+    ///
+    /// <para><b>Why the durability report is read after the crash.</b> A read before the crash goes
+    /// through the executors and can step the clock, and a step can let the waiting write finish
+    /// before the crash. The leader keeps the crashed follower's last report, so a read after the
+    /// crash gives the newest promise the follower made, and rule
+    /// <c>reported-durable-survives-crash</c> holds it to that promise.</para>
+    ///
+    /// <para>The old latency goes back in a <c>finally</c>, so a failure inside the window cannot
+    /// leave a slow disk that no heal knows about.</para>
+    /// </summary>
+    private async Task RunCrashDuringWriteAsync(
+        string target,
+        long latencyMilliseconds,
+        CancellationToken cancellationToken)
+    {
+        SimulationNode node = Node(target);
+
+        if (node.LifecycleStatus != SimulationNodeLifecycleStatus.Running)
+        {
+            await RunStepsAsync(options.StepsPerAction, deliver: true, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        RandomScenarioObservation observation = await ObserveAsync(cancellationToken).ConfigureAwait(false);
+
+        SimulatedWAL store = Store(target);
+        long latencyBefore = store.WriteLatencyMilliseconds;
+        long failedBefore = store.Counters.WritesFailedByCrash;
+
+        Task<ClientOperation>? append = null;
+
+        store.WriteLatencyMilliseconds = Math.Max(1, latencyMilliseconds);
+
+        try
+        {
+            if (observation.Leader is not null && observation.Running.Contains(observation.Leader))
+            {
+                append = history.AppendUniqueAsync(
+                    cluster, Node(observation.Leader), options.PartitionId, "Greeting", cancellationToken);
+            }
+
+            await cluster.RunUntilAsync(
+                () => Task.FromResult(node.HasWriteWaitingOnClock || append is { IsCompleted: true }),
+                options.StepsPerAction * OutageElectionBudgetFactor,
+                options.AdvanceMillisecondsPerStep,
+                cancellationToken).ConfigureAwait(false);
+
+            await cluster.CrashNodeAsync(node, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            store.WriteLatencyMilliseconds = latencyBefore;
+        }
+
+        if (store.Counters.WritesFailedByCrash > failedBefore)
+            CrashesDuringWriteReached++;
+
+        ReportedDurability? reported = await ReadReportedDurabilityAsync(target, cancellationToken).ConfigureAwait(false);
+        CheckReportedDurableSurvivedCrash(target, reported);
+
+        if (append is not null)
+        {
+            // A crashed leader's proposal ends with the next leader's term, and stepping is what
+            // brings that term.
+            await cluster.RunUntilAsync(
+                () => Task.FromResult(append.IsCompleted),
+                options.StepsPerAction * OutageElectionBudgetFactor,
+                options.AdvanceMillisecondsPerStep,
+                cancellationToken).ConfigureAwait(false);
+
+            await append.ConfigureAwait(false);
+        }
+
+        await RunStepsAsync(OutageRecoverySteps, deliver: true, cancellationToken).ConfigureAwait(false);
+    }
 
     /// <summary>
     /// What the leader believed about a follower's durable log just before the follower crashed.

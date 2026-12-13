@@ -21,6 +21,12 @@ public static class ClientHistoryCluster
     /// <para>The call goes through <see cref="SimulationCluster.DriveAsync"/> because in driven mode
     /// the calling thread is the only one that can serve the executor the proposal is queued on;
     /// awaiting it directly would park the driver inside the work it has not yet driven.</para>
+    ///
+    /// <para><b>A node that crashes under the call.</b> When the node crashes while the call is in
+    /// flight, the call can throw instead of answering: the crash disposes the partition the
+    /// proposal waits on. A real client then sees a dropped connection, and does not know whether
+    /// the entry reached the log. So the throw is recorded as <see cref="RaftOperationStatus.Errored"/>,
+    /// which the history treats as an unknown outcome. Any other throw still fails the run.</para>
     /// </summary>
     public static async Task<ClientOperation> AppendAsync(
         this ClientHistory history,
@@ -32,11 +38,21 @@ public static class ClientHistoryCluster
         CancellationToken cancellationToken)
     {
         int invokedAtStep = cluster.StepNumber;
+        int crashesAtInvoke = node.CrashCount;
         int invokedAtSequence = history.Invoke();
 
-        RaftReplicationResult result = await cluster.DriveAsync(
-            () => node.Manager.ReplicateLogs(partitionId, type, payload, cancellationToken: cancellationToken),
-            cancellationToken).ConfigureAwait(false);
+        RaftReplicationResult result;
+
+        try
+        {
+            result = await cluster.DriveAsync(
+                () => node.Manager.ReplicateLogs(partitionId, type, payload, cancellationToken: cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested && node.CrashCount > crashesAtInvoke)
+        {
+            result = new RaftReplicationResult(false, RaftOperationStatus.Errored, default, -1);
+        }
 
         return history.CompleteAppend(
             type,

@@ -82,6 +82,18 @@ public sealed record SimulationClusterOptions
     public long WalWriteLatencyMilliseconds { get; init; }
 
     /// <summary>
+    /// What a write latency does on every node's store: widen the window a crash can take
+    /// (<see cref="SimulatedWriteLatencyMode.Logical"/>, the default), or delay the sync write until
+    /// it is durable (<see cref="SimulatedWriteLatencyMode.Blocking"/>). See
+    /// <see cref="SimulatedWAL.WriteLatencyMode"/>.
+    ///
+    /// <para>Blocking needs threaded scheduling. <see cref="SimulationCluster.StartAsync"/> refuses it
+    /// with <see cref="DrivenScheduling"/>: the driving thread runs the write and is the only thread
+    /// that moves the clock the write waits on.</para>
+    /// </summary>
+    public SimulatedWriteLatencyMode WalWriteLatencyMode { get; init; }
+
+    /// <summary>
     /// When true, every node records its write-ahead events for the TLA+ trace validator (see
     /// <see cref="Trace.WalTraceRecorder"/> and <c>formal/README.md</c>). Off by default: a recorder
     /// holds every event of the run in memory.

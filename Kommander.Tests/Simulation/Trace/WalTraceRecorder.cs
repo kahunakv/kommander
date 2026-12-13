@@ -54,9 +54,10 @@ public sealed class WalTraceRecorder : IWalTraceSink
 
     /// <summary>
     /// Records a crash for every partition. A crash the model cannot describe is recorded as
-    /// unsupported instead, and validation of the node stops there: a store with a write latency
-    /// loses writes it reported as synced, and the lying-disk fault loses resolutions it fsynced.
-    /// Both break the fsync contract the model assumes, on purpose.
+    /// unsupported instead, and validation of the node stops there: a store with a logical write
+    /// latency loses writes it reported as synced, and the lying-disk fault loses resolutions it
+    /// fsynced. Both break the fsync contract the model assumes, on purpose. A store with a
+    /// blocking write latency keeps the contract, so its crashes are recorded as crashes.
     /// </summary>
     public void RecordCrash(bool breaksFsyncContract)
     {

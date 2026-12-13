@@ -214,7 +214,10 @@ public sealed class RandomScenarioGenerator : ScenarioGenerator<RandomScenarioAc
     private RandomScenarioAction DrawStorage(int index, RandomScenarioObservation observation)
     {
         string target = PickRunning(observation, "storage-target");
-        int kind = Random.NextInt("storage-kind", 0, 3);
+
+        // A slow-disk-only run draws no kind, so a run without the option consumes exactly the
+        // entropy it always did.
+        int kind = options.SlowDiskOnly ? 2 : Random.NextInt("storage-kind", 0, 3);
 
         if (kind == 0)
         {
@@ -269,8 +272,22 @@ public sealed class RandomScenarioGenerator : ScenarioGenerator<RandomScenarioAc
             bool blank = options.BlankRestartPercent > 0
                          && Random.NextInt("blank-restart", 0, 100) < options.BlankRestartPercent;
 
+            // The same rule for a crash inside a write. It is drawn after the blank restart, so a
+            // plan with blank restarts and without this option keeps its entropy too.
+            bool duringWrite = options.CrashDuringWritePercent > 0
+                               && Random.NextInt("crash-during-write", 0, 100) < options.CrashDuringWritePercent;
+
+            RandomScenarioAction crash = duringWrite
+                ? new RandomScenarioAction(
+                    index,
+                    RandomScenarioActionKind.CrashDuringWrite,
+                    target,
+                    null,
+                    Random.NextInt("crash-write-ms", 50, 300))
+                : new RandomScenarioAction(index, RandomScenarioActionKind.CrashNode, target);
+
             return Start(
-                new RandomScenarioAction(index, RandomScenarioActionKind.CrashNode, target),
+                crash,
                 key: $"life/crash/{target}",
                 heal: new RandomScenarioAction(
                     index,

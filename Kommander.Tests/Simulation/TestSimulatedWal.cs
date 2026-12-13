@@ -495,7 +495,256 @@ public sealed class TestSimulatedWal
         Assert.Equal(1, counters.NonSyncWrites);
     }
 
+    // ── Blocking latency ──────────────────────────────────────────────────
+
+    /// <summary>
+    /// In blocking mode a sync write returns only when its latency of simulated time has passed, and
+    /// it is durable when it returns: a crash right after keeps it. This is the slow disk that keeps
+    /// the fsync contract, the opposite of the logical mode's lying disk.
+    /// </summary>
+    [Fact]
+    public async Task Blocking_ASyncWriteReturnsWhenItsLatencyHasPassed_AndACrashThenKeepsIt()
+    {
+        VirtualTickSource clock = new();
+        SimulatedWAL wal = NewBlockingWal(clock, latencyMilliseconds: 50);
+
+        Task<RaftOperationStatus> write = Task.Run(
+            () => wal.Write([(PartitionId, [Entry(1, term: 1, RaftLogType.Proposed)])]),
+            TestContext.Current.CancellationToken);
+
+        await WaitUntilAsync(() => wal.NextWriteDueMilliseconds is not null);
+
+        Assert.Equal(clock.LogicalMilliseconds + 50, wal.NextWriteDueMilliseconds);
+        Assert.Empty(wal.ReadLogsRange(PartitionId, 0));
+
+        clock.AdvanceBy(49);
+
+        // A wait that wrongly ended would end on the advance, so give it time to show.
+        await Task.Delay(50, TestContext.Current.CancellationToken);
+        Assert.False(write.IsCompleted, "The write returned before its latency passed.");
+
+        clock.AdvanceBy(1);
+
+        Assert.Equal(RaftOperationStatus.Success, await write.WaitAsync(Bound, TestContext.Current.CancellationToken));
+        Assert.Null(wal.NextWriteDueMilliseconds);
+        Assert.Equal(0, wal.PendingDiskWrites);
+
+        wal.Crash();
+
+        Assert.Single(wal.ReadLogsRange(PartitionId, 0));
+
+        SimulatedWalCounters counters = wal.Counters;
+        Assert.Equal(0, counters.EntriesLostOnCrash);
+        Assert.Equal(1, counters.SyncWritesWaited);
+        Assert.Equal(50, counters.SimulatedWaitMilliseconds);
+        Assert.Equal(0, counters.WritesFailedByCrash);
+    }
+
+    /// <summary>
+    /// A crash fails a sync write that still waits, at once and without a clock advance, and the
+    /// write stores nothing. A crash that waited for the latency instead would hang a harness, which
+    /// moves the clock only between its steps.
+    /// </summary>
+    [Fact]
+    public async Task Blocking_ACrashFailsAWaitingWrite_WithoutWaitingForItsLatency()
+    {
+        VirtualTickSource clock = new();
+        SimulatedWAL wal = NewBlockingWal(clock, latencyMilliseconds: 50);
+
+        Task<RaftOperationStatus> write = Task.Run(
+            () => wal.Write([(PartitionId, [Entry(1, term: 1, RaftLogType.Proposed)])]),
+            TestContext.Current.CancellationToken);
+
+        await WaitUntilAsync(() => wal.NextWriteDueMilliseconds is not null);
+
+        long before = clock.LogicalMilliseconds;
+        wal.Crash();
+
+        Assert.Equal(RaftOperationStatus.Errored, await write.WaitAsync(Bound, TestContext.Current.CancellationToken));
+        Assert.Equal(before, clock.LogicalMilliseconds);
+        Assert.Empty(wal.ReadLogsRange(PartitionId, 0));
+        Assert.Equal(0, wal.PendingDiskWrites);
+        Assert.Null(wal.NextWriteDueMilliseconds);
+        Assert.Equal(1, wal.Counters.WritesFailedByCrash);
+        Assert.Equal(0, wal.Counters.SyncWritesWaited);
+
+        // The restarted store takes writes again. With no latency a sync write does not wait.
+        wal.WriteLatencyMilliseconds = 0;
+
+        Assert.Equal(RaftOperationStatus.Success, wal.Write([(PartitionId, [Entry(1, term: 2, RaftLogType.Proposed)])]));
+        Assert.Equal(2, wal.GetTermAt(PartitionId, 1));
+    }
+
+    /// <summary>
+    /// One write at a time goes through the disk. An unsynced write that arrives while a sync write
+    /// waits waits behind it, then applies after it, and rides the next sync write as it does in
+    /// the logical mode: it is not durable when the earlier sync write returns.
+    ///
+    /// <para>The two writes carry the same id, so the order is visible in the stored row: the marker
+    /// must win.</para>
+    /// </summary>
+    [Fact]
+    public async Task Blocking_AnUnsyncedWriteWaitsBehindASyncWrite_AndRidesTheNextOne()
+    {
+        VirtualTickSource clock = new();
+        SimulatedWAL wal = NewBlockingWal(clock, latencyMilliseconds: 50);
+
+        Task<RaftOperationStatus> propose = Task.Run(
+            () => wal.Write([(PartitionId, [Entry(1, term: 1, RaftLogType.Proposed)])]),
+            TestContext.Current.CancellationToken);
+
+        await WaitUntilAsync(() => wal.NextWriteDueMilliseconds is not null);
+
+        Task<RaftOperationStatus> marker = Task.Run(
+            () => wal.Write([(PartitionId, [Entry(1, term: 1, RaftLogType.Committed)])], sync: false),
+            TestContext.Current.CancellationToken);
+
+        await WaitUntilAsync(() => wal.PendingDiskWrites == 2);
+
+        Assert.False(marker.IsCompleted, "The unsynced write passed the sync write that waits ahead of it.");
+        Assert.Empty(wal.ReadLogsRange(PartitionId, 0));
+
+        clock.AdvanceBy(50);
+
+        Assert.Equal(RaftOperationStatus.Success, await propose.WaitAsync(Bound, TestContext.Current.CancellationToken));
+        Assert.Equal(RaftOperationStatus.Success, await marker.WaitAsync(Bound, TestContext.Current.CancellationToken));
+
+        List<RaftLog> stored = wal.ReadLogsRange(PartitionId, 0);
+        Assert.Equal(RaftLogType.Committed, Assert.Single(stored).Type);
+
+        // The marker rides: the snapshot reports it inside the window, and the next sync write
+        // carries it.
+        Assert.Equal([1L], wal.Snapshot().Partition(PartitionId)!.NonDurableIds);
+
+        Task<RaftOperationStatus> carrier = Task.Run(
+            () => wal.Write([(PartitionId, [Entry(2, term: 1, RaftLogType.Proposed)])]),
+            TestContext.Current.CancellationToken);
+
+        await WaitUntilAsync(() => wal.NextWriteDueMilliseconds is not null);
+        clock.AdvanceBy(50);
+
+        Assert.Equal(RaftOperationStatus.Success, await carrier.WaitAsync(Bound, TestContext.Current.CancellationToken));
+
+        wal.Crash();
+
+        stored = wal.ReadLogsRange(PartitionId, 0);
+        Assert.Equal([1L, 2L], stored.Select(entry => entry.Id));
+        Assert.Equal(RaftLogType.Committed, stored[0].Type);
+        Assert.Equal(0, wal.Counters.EntriesLostOnCrash);
+    }
+
+    /// <summary>
+    /// The unsynced write of the test above, crashed before any later sync write: the crash takes
+    /// the marker and keeps the synced row under it. Blocking mode keeps the fsync contract for sync
+    /// writes only; the single-fsync window of an unsynced write stays open.
+    /// </summary>
+    [Fact]
+    public async Task Blocking_ACrashTakesAnUnsyncedWriteThatNoSyncWriteCarried()
+    {
+        VirtualTickSource clock = new();
+        SimulatedWAL wal = NewBlockingWal(clock, latencyMilliseconds: 50);
+
+        Task<RaftOperationStatus> propose = Task.Run(
+            () => wal.Write([(PartitionId, [Entry(1, term: 1, RaftLogType.Proposed)])]),
+            TestContext.Current.CancellationToken);
+
+        await WaitUntilAsync(() => wal.NextWriteDueMilliseconds is not null);
+        clock.AdvanceBy(50);
+
+        Assert.Equal(RaftOperationStatus.Success, await propose.WaitAsync(Bound, TestContext.Current.CancellationToken));
+
+        // No fsync of its own and no wait: the queue is empty, so it applies at once.
+        Assert.Equal(
+            RaftOperationStatus.Success,
+            wal.Write([(PartitionId, [Entry(1, term: 1, RaftLogType.Committed)])], sync: false));
+
+        wal.Crash();
+
+        Assert.Equal(RaftLogType.Proposed, Assert.Single(wal.ReadLogsRange(PartitionId, 0)).Type);
+        Assert.Equal(1, wal.Counters.EntriesLostOnCrash);
+    }
+
+    /// <summary>
+    /// A power cut fails the waiting write and every later mutation at once, metadata included, and
+    /// reads still answer. The crash that follows brings the store back. A harness cuts the power
+    /// before it disposes a node, so no WAL thread waits on a clock that nobody moves.
+    /// </summary>
+    [Fact]
+    public async Task Blocking_APowerCutFailsWaitingAndLaterWrites_UntilTheCrash()
+    {
+        VirtualTickSource clock = new();
+        SimulatedWAL wal = NewBlockingWal(clock, latencyMilliseconds: 0);
+
+        Assert.Equal(RaftOperationStatus.Success, wal.Write([(PartitionId, [Entry(1, term: 1, RaftLogType.Proposed)])]));
+
+        wal.WriteLatencyMilliseconds = 50;
+
+        Task<RaftOperationStatus> waiting = Task.Run(
+            () => wal.Write([(PartitionId, [Entry(2, term: 1, RaftLogType.Proposed)])]),
+            TestContext.Current.CancellationToken);
+
+        await WaitUntilAsync(() => wal.NextWriteDueMilliseconds is not null);
+
+        wal.CutPower();
+
+        Assert.Equal(RaftOperationStatus.Errored, await waiting.WaitAsync(Bound, TestContext.Current.CancellationToken));
+        Assert.Equal(RaftOperationStatus.Errored, wal.Write([(PartitionId, [Entry(3, term: 1, RaftLogType.Proposed)])], sync: false));
+        Assert.False(wal.SetMetaData("key", "value"));
+        Assert.Equal(RaftOperationStatus.Errored, wal.TruncateLogsAfter(PartitionId, 0));
+
+        // A refused truncation answers the max the log still ends at, not a placeholder.
+        Assert.Equal((RaftOperationStatus.Errored, 1L), wal.TruncateLogsAfterAndGetMax(PartitionId, 0));
+
+        Assert.Single(wal.ReadLogsRange(PartitionId, 0));
+        Assert.Equal(5, wal.Counters.WritesFailedByCrash);
+
+        wal.Crash();
+
+        Assert.True(wal.SetMetaData("key", "value"));
+        Assert.Single(wal.ReadLogsRange(PartitionId, 0));
+    }
+
+    /// <summary>
+    /// A store built without a tick source has nothing to wait on, so it refuses the blocking mode
+    /// rather than block on real time or not at all.
+    /// </summary>
+    [Fact]
+    public void Blocking_NeedsATickSource()
+    {
+        using SimulatedWAL wal = NewWal(out _);
+
+        Assert.Throws<InvalidOperationException>(() => wal.WriteLatencyMode = SimulatedWriteLatencyMode.Blocking);
+        Assert.Equal(SimulatedWriteLatencyMode.Logical, wal.WriteLatencyMode);
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Real time a blocking test gives a write thread to reach a state. Only a broken store uses
+    /// it up: every state here is reached in microseconds.
+    /// </summary>
+    private static readonly TimeSpan Bound = TimeSpan.FromSeconds(10);
+
+    private static SimulatedWAL NewBlockingWal(VirtualTickSource clock, long latencyMilliseconds) =>
+        new(NullLogger<IRaft>.Instance, () => clock.LogicalMilliseconds, clock)
+        {
+            WriteLatencyMode = SimulatedWriteLatencyMode.Blocking,
+            WriteLatencyMilliseconds = latencyMilliseconds,
+        };
+
+    /// <summary>Polls <paramref name="condition"/> on real time until it holds, or fails after <see cref="Bound"/>.</summary>
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        DateTime deadline = DateTime.UtcNow + Bound;
+
+        while (!condition())
+        {
+            if (DateTime.UtcNow > deadline)
+                Assert.Fail("A blocking write did not reach the expected state.");
+
+            await Task.Delay(1, TestContext.Current.CancellationToken);
+        }
+    }
 
     /// <summary>A settable simulated clock, so a test decides where a crash falls in the window.</summary>
     private sealed class Clock

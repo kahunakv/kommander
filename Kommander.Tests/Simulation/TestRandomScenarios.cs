@@ -533,6 +533,51 @@ public sealed class TestRandomScenarios
     }
 
     /// <summary>
+    /// The options of the blocking slow-disk sweep. Public so a plan replay or a probe can rebuild
+    /// the same run.
+    /// </summary>
+    public static RandomScenarioOptions BlockingSlowDiskOptions => new()
+    {
+        WalWriteLatencyMode = SimulatedWriteLatencyMode.Blocking,
+        SlowDiskOnly = true,
+        StorageFaultWeight = 18,
+        LifecycleFaultWeight = 18,
+        CrashDuringWritePercent = 50,
+    };
+
+    /// <summary>
+    /// The blocking slow-disk family: every store delays each sync write until it is durable, the
+    /// storage faults are slow disks only, and half the crashes land inside a write that waits on
+    /// a slow disk.
+    ///
+    /// <para><b>Why a family of its own.</b> In every other family a slow disk is a lying disk: the
+    /// write returns at once, and a crash inside the latency window takes it away. That models a
+    /// disk that breaks the fsync contract, so a run with such a crash cannot judge a durability
+    /// promise. Here a sync write returns only when it is durable. A node is slow but honest, and
+    /// rule <c>reported-durable-survives-crash</c> and the WAL trace keep their meaning across every
+    /// crash. The state the family exists for is a leader or a follower that the clock holds inside
+    /// a write while the rest of the cluster moves on.</para>
+    ///
+    /// <para>The runs are threaded, because the blocking mode refuses driven scheduling.</para>
+    /// </summary>
+    [Theory]
+    [Trait("Category", "DSTRandom")]
+    [MemberData(nameof(Seeds))]
+    public async Task AGeneratedRunUnderBlockingSlowDisks_HoldsEveryCheck(ulong seed)
+    {
+        RandomScenarioReport report = await RunSeedAsync(
+            seed, BlockingSlowDiskOptions, TestContext.Current.CancellationToken);
+
+        Assert.True(report.InvariantChecks > 0, "The run checked no invariants.");
+
+        output.WriteLine(
+            $"seed={seed} slowDisks={report.CountOf(RandomScenarioActionKind.SlowDisk)} " +
+            $"crashes={report.CountOf(RandomScenarioActionKind.CrashNode)} " +
+            $"crashesDuringWrite={report.CountOf(RandomScenarioActionKind.CrashDuringWrite)} " +
+            $"reached={report.CrashesDuringWriteReached}");
+    }
+
+    /// <summary>
     /// A generated plan replays from the artifact a failure would leave behind.
     ///
     /// <para>The check the whole failure report depends on. A plan is written, read back, and

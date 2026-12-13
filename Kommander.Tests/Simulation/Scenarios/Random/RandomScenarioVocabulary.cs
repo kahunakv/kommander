@@ -36,7 +36,7 @@ public sealed class RandomScenarioVocabulary : ScenarioVocabulary<RandomScenario
             $" {action.Target} -> {action.Secondary} copies={action.Value}",
         RandomScenarioActionKind.FailWrites =>
             $" {action.Target} writes={action.Value}",
-        RandomScenarioActionKind.SlowDisk =>
+        RandomScenarioActionKind.SlowDisk or RandomScenarioActionKind.CrashDuringWrite =>
             $" {action.Target} latencyMs={action.Value}",
         RandomScenarioActionKind.HangSnapshotExport =>
             $" {action.Target} exports={action.Value}",
@@ -53,6 +53,7 @@ public sealed class RandomScenarioVocabulary : ScenarioVocabulary<RandomScenario
     public override string? FaultKeyOf(RandomScenarioAction action) => action.Kind switch
     {
         RandomScenarioActionKind.CrashNode => $"lifecycle/{action.Target}",
+        RandomScenarioActionKind.CrashDuringWrite => $"lifecycle/{action.Target}",
         RandomScenarioActionKind.PauseNode => $"pause/{action.Target}",
         RandomScenarioActionKind.BlockLink => $"link/{action.Target}->{action.Secondary}",
         RandomScenarioActionKind.StarveDisk => $"disk/{action.Target}",
@@ -96,6 +97,7 @@ public sealed class RandomScenarioVocabulary : ScenarioVocabulary<RandomScenario
         RandomScenarioActionKind.DuplicateLink => 2,
         RandomScenarioActionKind.FailWrites => 1,
         RandomScenarioActionKind.SlowDisk => 1,
+        RandomScenarioActionKind.CrashDuringWrite => 1,
         _ => null,
     };
 }

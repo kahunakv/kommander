@@ -207,6 +207,32 @@ public sealed record RandomScenarioOptions
     public int RingPartitionWeight { get; init; }
 
     /// <summary>
+    /// What a slow disk does on every node's store: widen the window a crash can take
+    /// (<see cref="SimulatedWriteLatencyMode.Logical"/>, the default, the lying disk), or delay each
+    /// sync write until it is durable (<see cref="SimulatedWriteLatencyMode.Blocking"/>, a slow disk
+    /// that keeps the fsync contract). The blocking family sets it. The runs are threaded, which the
+    /// blocking mode needs.
+    /// </summary>
+    public SimulatedWriteLatencyMode WalWriteLatencyMode { get; init; }
+
+    /// <summary>
+    /// When true, every storage fault the run draws is a slow disk, never a full disk or a failed
+    /// write. False by default, and at false the draw consumes exactly the entropy it always did.
+    ///
+    /// <para>The blocking family sets it. A slow disk takes no node out of the quorum, so several
+    /// nodes can be slow at once, and with crashes drawn beside them the run reaches crashes on slow
+    /// disks often. A full disk would also spend the quorum budget that a crash needs.</para>
+    /// </summary>
+    public bool SlowDiskOnly { get; init; }
+
+    /// <summary>
+    /// Percentage of crash draws that become <see cref="RandomScenarioActionKind.CrashDuringWrite"/>:
+    /// a crash that lands while a sync write on the node waits on its slow disk. Zero by default,
+    /// and at zero no entropy is drawn for it, so the existing plans do not change.
+    /// </summary>
+    public int CrashDuringWritePercent { get; init; }
+
+    /// <summary>
     /// Applies the node configuration these options imply. One place, so the sweep, the shrinker
     /// and the regression replay cannot build a cluster that differs from the run they reproduce.
     /// </summary>
@@ -228,6 +254,7 @@ public sealed record RandomScenarioOptions
             Seed = seed,
             ConfigureNode = ApplyTo,
             ModelSwimLiveness = EnableQuiescence,
+            WalWriteLatencyMode = WalWriteLatencyMode,
         };
 
         if (StartElectionTimeoutMs is { } startElection)
@@ -350,6 +377,9 @@ public sealed record RandomScenarioOptions
             ["enableCheckQuorum"] = EnableCheckQuorum.ToString(),
             ["startElectionTimeoutMs"] = StartElectionTimeoutMs?.ToString(CultureInfo.InvariantCulture) ?? "default",
             ["endElectionTimeoutMs"] = EndElectionTimeoutMs?.ToString(CultureInfo.InvariantCulture) ?? "default",
+            ["walWriteLatencyMode"] = WalWriteLatencyMode.ToString(),
+            ["slowDiskOnly"] = SlowDiskOnly.ToString(),
+            ["crashDuringWritePercent"] = CrashDuringWritePercent.ToString(),
         };
 
     /// <summary>
@@ -413,7 +443,25 @@ public sealed record RandomScenarioOptions
             EnableCheckQuorum = Bool(parameters, "enableCheckQuorum", defaults.EnableCheckQuorum),
             StartElectionTimeoutMs = (int?)OptionalLong(parameters, "startElectionTimeoutMs"),
             EndElectionTimeoutMs = (int?)OptionalLong(parameters, "endElectionTimeoutMs"),
+            WalWriteLatencyMode = LatencyMode(parameters, "walWriteLatencyMode", defaults.WalWriteLatencyMode),
+            SlowDiskOnly = Bool(parameters, "slowDiskOnly", defaults.SlowDiskOnly),
+            CrashDuringWritePercent = Int(parameters, "crashDuringWritePercent", defaults.CrashDuringWritePercent),
         };
+    }
+
+    private static SimulatedWriteLatencyMode LatencyMode(
+        IReadOnlyDictionary<string, string> parameters,
+        string key,
+        SimulatedWriteLatencyMode fallback)
+    {
+        if (!parameters.TryGetValue(key, out string? text))
+            return fallback;
+
+        if (!Enum.TryParse(text, ignoreCase: false, out SimulatedWriteLatencyMode value)
+            || !Enum.IsDefined(value))
+            throw new FormatException($"Parameter '{key}' is not a write latency mode: '{text}'.");
+
+        return value;
     }
 
     private static int Int(IReadOnlyDictionary<string, string> parameters, string key, int fallback)

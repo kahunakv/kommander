@@ -91,6 +91,39 @@ stepping while it is in flight. `VirtualTickSource.PendingDelayCount` and
 The leadership-barrier drain loops stay on real time on purpose. They wait for write-ahead-log writes
 to land, which you complete by pumping the write-ahead log, not by moving time.
 
+## Slow disks
+
+`SimulatedWAL.WriteLatencyMilliseconds` makes a disk slow. `WriteLatencyMode` sets what the latency
+does:
+
+- `Logical`, the default, models a disk that lies. A write returns at once. A crash inside the
+  latency window loses the write, also when the write was a sync write. Use it to find code that
+  trusts an fsync too early.
+- `Blocking` models a disk that is slow but keeps the fsync contract. A sync write waits for the
+  latency on the simulated clock, and it is durable when it returns. An unsynced write waits in the
+  same disk queue, and the next sync write makes it durable. A crash fails each write that still
+  waits, and the crash does not wait for the clock.
+
+The blocking mode needs the clock. Create the store with
+`new SimulatedWAL(logger, () => clock.LogicalMilliseconds, clock)`. The two-argument constructor
+refuses the blocking mode.
+
+The blocking mode needs a node with its own scheduling threads (`EnableInternalSchedulingThreads =
+true`). A sync write holds the calling thread until you move the clock. In driven mode that thread
+is your driver, so the write would wait for a step that only the driver can run. Call
+`ThrowIfDrivenAndBlocking(manager.SchedulingDriver)` when you build a node, to refuse that setup.
+
+Three more things apply to a blocking store:
+
+- A node waits inside the store, so keep stepping the clock while you wait for a client call, a
+  read, or a drain. `NextWriteDueMilliseconds` and `PendingDiskWrites` tell you what the store
+  waits for.
+- Call `CutPower()` before you dispose a crashed node's `RaftManager`. Dispose waits for the
+  write-ahead-log threads, and a thread that waits on a clock that nobody moves never ends.
+  `CutPower()` fails each waiting write and each later write until `Crash()`.
+- `Counters.SyncWritesWaited`, `SimulatedWaitMilliseconds` and `WritesFailedByCrash` tell you
+  whether a run reached the slow disk.
+
 ## Plans with your own actions
 
 A plan is a list of `ScenarioAction<TKind>`, where `TKind` is your own enum: one member for each
