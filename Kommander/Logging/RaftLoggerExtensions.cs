@@ -479,6 +479,12 @@ public static partial class RaftLoggerExtensions
     [LoggerMessage(Level = LogLevel.Debug, Message = "Removed {Count} from WAL for partition {PartitionId}")]
     public static partial void LogDebugRemovedFromWal(this ILogger<IRaft> logger, int count, int partitionId);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Last checkpoint of partition {PartitionId} stays below checkpoint {CheckpointId}: entry {EntryId} {Reason}. It is now {LastCheckpoint}, and it advances when a later checkpoint finds the entry committed here")]
+    public static partial void LogWarnLastCheckpointWithheld(this ILogger<IRaft> logger, int partitionId, long checkpointId, long entryId, string reason, long lastCheckpoint);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Last checkpoint of partition {PartitionId} lowered from {LastCheckpoint} to {Repaired}: entry {EntryId} below it is not committed in this store. The restore now starts below that entry, so the leader sends it again")]
+    public static partial void LogWarnLastCheckpointRepaired(this ILogger<IRaft> logger, int partitionId, long lastCheckpoint, long entryId, long repaired);
+
     // ── Safety option audit ───────────────────────────────────────────────
 
     [LoggerMessage(Level = LogLevel.Information, Message = "[Kommander] {Kind} fence not enabled: {Option}={Current} (protected value: {Safe}). {Hazard}")]

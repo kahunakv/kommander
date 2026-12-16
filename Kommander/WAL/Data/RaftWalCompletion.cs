@@ -97,6 +97,14 @@ public sealed record RaftWalCompletion(
 )
 {
     /// <summary>
+    /// The entries a FAILED write carried, as (id, term) in ascending id order; null for a write that
+    /// succeeded. The failed-write repair compares them with the disk: a write that only rewrote an
+    /// entry an earlier write had stored (a commit marker over its own row) lost nothing when it
+    /// failed, while a first write or the replacement of another term's row did.
+    /// </summary>
+    public (long Id, long Term)[]? FailedEntries { get; init; }
+
+    /// <summary>
     /// Stopwatch stamp of the moment the scheduler saw the batch durable, or 0 when the round
     /// stages (<see cref="Kommander.Diagnostics.RoundStageInstrumentation"/>) are off. The executor
     /// subtracts it to time the completion's trip back to the partition. Diagnostic only; no

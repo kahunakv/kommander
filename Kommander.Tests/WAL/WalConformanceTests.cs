@@ -1186,16 +1186,18 @@ public abstract class WalConformanceTests
         using IWAL wal = CreateWal(out Action cleanup);
         try
         {
+            // The unresolved types stand above the checkpoint: below it, they would hold it back (see
+            // TestCheckpointOverUnresolvedRow).
             wal.Write([(74, [
-                new RaftLog { Id = 1, Term = 1, Type = RaftLogType.Proposed,             LogType = "t" },
-                new RaftLog { Id = 2, Term = 1, Type = RaftLogType.Committed,            LogType = "t" },
-                new RaftLog { Id = 3, Term = 1, Type = RaftLogType.ProposedCheckpoint,   LogType = "t" },
-                new RaftLog { Id = 4, Term = 1, Type = RaftLogType.RolledBack,           LogType = "t" },
-                new RaftLog { Id = 5, Term = 1, Type = RaftLogType.RolledBackCheckpoint, LogType = "t" },
-                new RaftLog { Id = 6, Term = 1, Type = RaftLogType.CommittedCheckpoint,  LogType = "t" },
-                new RaftLog { Id = 7, Term = 1, Type = RaftLogType.Committed,            LogType = "t" }
+                new RaftLog { Id = 1, Term = 1, Type = RaftLogType.Committed,            LogType = "t" },
+                new RaftLog { Id = 2, Term = 1, Type = RaftLogType.RolledBack,           LogType = "t" },
+                new RaftLog { Id = 3, Term = 1, Type = RaftLogType.CommittedCheckpoint,  LogType = "t" },
+                new RaftLog { Id = 4, Term = 1, Type = RaftLogType.RolledBackCheckpoint, LogType = "t" },
+                new RaftLog { Id = 5, Term = 1, Type = RaftLogType.Committed,            LogType = "t" },
+                new RaftLog { Id = 6, Term = 1, Type = RaftLogType.ProposedCheckpoint,   LogType = "t" },
+                new RaftLog { Id = 7, Term = 1, Type = RaftLogType.Proposed,             LogType = "t" }
             ])]);
-            Assert.Equal(6, wal.GetLastCheckpoint(74));
+            Assert.Equal(3, wal.GetLastCheckpoint(74));
         }
         finally { cleanup(); }
     }

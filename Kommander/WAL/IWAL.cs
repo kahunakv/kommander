@@ -250,7 +250,14 @@ public interface IWAL : IDisposable
     /// </summary>
     public long GetCurrentTerm(int partitionId);
 
-    /// <summary>Returns the id of the last <see cref="RaftLogType.CommittedCheckpoint"/> log, or -1 if none.</summary>
+    /// <summary>
+    /// Returns the last checkpoint, or -1 if there is none: the highest
+    /// <see cref="RaftLogType.CommittedCheckpoint"/> whose whole prefix this store held as committed,
+    /// rolled back or compacted when a checkpoint landed. The restore, the apply path and compaction
+    /// trust it as a certificate for that prefix. So a checkpoint row can stand above it: one that
+    /// landed over a missing id, or over a row still <see cref="RaftLogType.Proposed"/> here, certifies
+    /// nothing until a later checkpoint finds the prefix resolved.
+    /// </summary>
     public long GetLastCheckpoint(int partitionId);
 
     /// <summary>
@@ -266,6 +273,43 @@ public interface IWAL : IDisposable
     /// floor, and its leader re-seeds it by snapshot for entries it never lacked.</para>
     /// </summary>
     public long GetCompactionFloor(int partitionId) => 0;
+
+    /// <summary>
+    /// Tells the store that every id through <paramref name="logIndex"/> is committed, whatever type
+    /// its row has on disk. The last checkpoint may then rise over a <see cref="RaftLogType.Proposed"/>
+    /// row at or below it, which it must not do otherwise.
+    ///
+    /// <para><b>Who calls it.</b> A restore that starts above the last checkpoint because the
+    /// application reported a durable position there
+    /// (<see cref="IApplicationDurabilityProvider"/>). A crash can take the commit marker of a row the
+    /// application already holds, and the leader never sends that row again, so it stays
+    /// <c>Proposed</c> for as long as the store keeps it. Without this call no later checkpoint could
+    /// rise over it and compaction would stop.</para>
+    ///
+    /// <para>Kept in memory only: each restart asks the application again. A truncation lowers it,
+    /// because a row written later at a truncated id is a new row. Default: ignored, for a store that
+    /// does not read row types.</para>
+    /// </summary>
+    public void CertifyResolvedThrough(int partitionId, long logIndex) { }
+
+    /// <summary>
+    /// Checks the persisted last checkpoint against the rows below it, and lowers it when it covers a
+    /// row that is still unresolved. Returns the last checkpoint that holds after the check. The
+    /// restore calls it before it reads the log.
+    ///
+    /// <para><b>Why.</b> Earlier releases raised the last checkpoint over any present row, so a store
+    /// they wrote can certify a <see cref="RaftLogType.Proposed"/> row as committed. A restart that
+    /// trusts it skips the row for good. The check lowers the last checkpoint to the highest
+    /// checkpoint row below the unresolved one, or to the end of the compacted prefix when none is
+    /// left: the value the store would hold if it had never been raised. The leader then sends the
+    /// row again.</para>
+    ///
+    /// <para>Two kinds of unresolved row are left alone: one at or below
+    /// <paramref name="certifiedThrough"/> (the application already holds it), and one below an
+    /// installed snapshot boundary (the snapshot covers it). A store that this release wrote from the
+    /// start never needs the repair. Default: no check.</para>
+    /// </summary>
+    public long RepairLastCheckpoint(int partitionId, long certifiedThrough) => GetLastCheckpoint(partitionId);
 
     /// <summary>
     /// Returns the total number of persisted log rows for the partition.

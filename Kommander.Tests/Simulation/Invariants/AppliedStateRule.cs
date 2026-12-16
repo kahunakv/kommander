@@ -120,13 +120,15 @@ public static class AppliedStateRule
             }
 
             // Owed because another node applied it and this node committed that far, while this
-            // node's log does not hold it as something that is never delivered.
+            // node's log does not hold it as something that is never delivered. A row held as Proposed
+            // is owed too: this node claims to have committed it, and it did not hand it over. That was
+            // an exemption here, and it hid a restart that jumped its commit index over such a row.
             foreach (long id in union.Keys)
             {
                 if (id > view.CommitIndex || state.ContainsKey(id))
                     continue;
 
-                if (held.TryGetValue(id, out RaftLog? own) && !IsDelivered(own))
+                if (held.TryGetValue(id, out RaftLog? own) && IsNeverDelivered(own))
                     continue;
 
                 if (!missing.Contains(id))
@@ -144,6 +146,11 @@ public static class AppliedStateRule
 
         return problems;
     }
+
+    /// <summary>A row whose final form is one the library never hands to the application.</summary>
+    private static bool IsNeverDelivered(RaftLog log) =>
+        log.Type is not (RaftLogType.Committed or RaftLogType.Proposed)
+        || log.LogType == Kommander.System.RaftSystemConfig.LeadershipBarrierLogType;
 
     /// <summary>The two filters the library applies before it hands an entry to the application.</summary>
     private static bool IsDelivered(RaftLog log) =>

@@ -53,7 +53,8 @@ public sealed class RaftPendingWalOperation
 
     /// <summary>
     /// True when this <c>LeaderCommit</c> operation is the durable re-commit of INHERITED
-    /// prior-term entries issued by the inherited-entry drain (not a client proposal's commit).
+    /// prior-term entries issued by the inherited-entry drain, or writes again a commit marker that
+    /// failed (not a client proposal's commit).
     /// Its completion carries no proposal ticket and must not run the ordinary leader-commit
     /// handling — it only confirms that the lazily written commit markers reached the WAL queue.
     /// </summary>

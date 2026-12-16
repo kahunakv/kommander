@@ -142,7 +142,9 @@ internal sealed class WalCompletionRouter
         {
             // Only the frontiers this op's enqueue path actually advanced: proposes advance
             // presence (new rows), commits advance the commit frontier (resolutions), follower
-            // appends advance both; rollbacks re-write already-present ids and advance neither.
+            // appends advance both; rollbacks re-write already-present ids and advance neither. A
+            // follower append can carry commit markers over rows that are already on disk, so the repair
+            // gets the exact entries and lowers presence only below one the disk lacks.
             (bool regressPresence, bool regressCommit) = completion.OperationType switch
             {
                 WALWriteOperationType.LeaderPropose => (true, false),
@@ -153,7 +155,7 @@ internal sealed class WalCompletionRouter
 
             if (regressPresence || regressCommit)
                 await wal.RegressFrontiersAfterFailedWriteAsync(
-                    completion.MinLogIndex, completion.MaxLogIndex, regressPresence, regressCommit).ConfigureAwait(false);
+                    completion.MinLogIndex, completion.MaxLogIndex, regressPresence, regressCommit, completion.FailedEntries).ConfigureAwait(false);
         }
 
         // ── Publish hold release ───────────────────────────────────────────────
@@ -277,6 +279,16 @@ internal sealed class WalCompletionRouter
                 return;
             }
         }
+
+        // ── Commit markers that failed earlier ─────────────────────────────────
+        // This store accepted a write again, so a leader writes the markers it lost. Before the
+        // dispatch on purpose: the completion of a checkpoint's propose enqueues the checkpoint's own
+        // marker, and the last checkpoint rises only when the markers below it are in the log first.
+        if (applier.HasUnwrittenMarkers
+            && completion.Status == RaftOperationStatus.Success
+            && completion.MinLogIndex >= 0
+            && coreState.NodeState == RaftNodeState.Leader)
+            await applier.RewriteUnwrittenMarkersAsync().ConfigureAwait(false);
 
         switch (completion.OperationType)
         {
@@ -637,14 +649,17 @@ internal sealed class WalCompletionRouter
         // Inherited-tail re-commit (see EnqueueInheritedRecommitMarkers): no proposal ticket, no
         // client waiter, no commit broadcast — the markers are lazy durability for entries already
         // committed and applied. Success needs nothing further; failure only means the on-disk
-        // range stays Proposed (and therefore unbackfillable) until a later drain retries, which
-        // is worth a log line but must not run the ordinary null-proposal failure handling below
-        // (that path can revert an armed promotion).
+        // range stays Proposed (and therefore unbackfillable) until the next successful write
+        // retries it, which is worth a log line but must not run the ordinary null-proposal failure
+        // handling below (that path can revert an armed promotion).
         if (pending is { IsInheritedRecommit: true })
         {
             if (completion.Status != RaftOperationStatus.Success)
-                logger.LogWarning("[{LocalEndpoint}/{PartitionId}/{State}] Durable re-commit of inherited entries failed ({Status}) — the range stays Proposed on disk and cannot be backfilled until a later drain retries.",
+            {
+                applier.NoteUnwrittenMarkers(completion);
+                logger.LogWarning("[{LocalEndpoint}/{PartitionId}/{State}] Durable re-commit of inherited entries failed ({Status}) — the range stays Proposed on disk and cannot be backfilled until this leader's next successful write retries it.",
                     host.LocalEndpoint, host.PartitionId, coreState.NodeState, completion.Status);
+            }
             return;
         }
 
@@ -652,13 +667,17 @@ internal sealed class WalCompletionRouter
         // path): the entries are applied and the resolution is on its way to the peers. All that is
         // left of this operation is the marker write, and a marker is bookkeeping. One that failed
         // leaves the rows Proposed in this store, exactly as a marker lost to a crash does, and the
-        // commit stands: a quorum holds the entries.
+        // commit stands: a quorum holds the entries. Nobody sends a leader its own entries again, so
+        // it writes the marker again itself (LogApplicator.RewriteUnwrittenMarkersAsync).
         if (pending is { CommittedAtQuorum: true })
         {
             if (completion.Status != RaftOperationStatus.Success)
+            {
+                applier.NoteUnwrittenMarkers(completion);
                 logger.LogWarning(
-                    "[{LocalEndpoint}/{PartitionId}/{State}] Commit marker write for ticket {Ticket} failed ({Status}) after the commit took effect at quorum; entries up to {MaxLogIndex} stay Proposed in this store",
+                    "[{LocalEndpoint}/{PartitionId}/{State}] Commit marker write for ticket {Ticket} failed ({Status}) after the commit took effect at quorum; entries up to {MaxLogIndex} stay Proposed in this store until the next successful write",
                     host.LocalEndpoint, host.PartitionId, coreState.NodeState, pending.TicketId, completion.Status, completion.MaxLogIndex);
+            }
             return;
         }
 

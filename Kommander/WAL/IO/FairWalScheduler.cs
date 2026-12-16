@@ -2955,7 +2955,12 @@ public sealed class FairWalScheduler : IRaftWalScheduler, IDisposable
             ResolvedSparseLogIds: resolvedSparseIds
         )
         {
-            DurableStageTicks = durableStageTicks
+            DurableStageTicks = durableStageTicks,
+
+            // Copied, not referenced: the list belongs to the operation, and the completion outlives it.
+            FailedEntries = status == RaftOperationStatus.Success
+                ? null
+                : logs.Select(static log => (log.Id, log.Term)).OrderBy(static entry => entry.Id).ToArray()
         };
     }
 

@@ -59,8 +59,9 @@ internal sealed class RaftWalFacadeAdapter : Scheduling.IRaftWalFacade
 
     public long GetPresentTerm() => wal.GetPresentTerm();
 
-    public ValueTask RegressFrontiersAfterFailedWriteAsync(long minLogIndex, long maxLogIndex, bool regressPresence, bool regressCommit) =>
-        wal.RegressFrontiersAfterFailedWriteAsync(minLogIndex, maxLogIndex, regressPresence, regressCommit);
+    public ValueTask RegressFrontiersAfterFailedWriteAsync(
+        long minLogIndex, long maxLogIndex, bool regressPresence, bool regressCommit, (long Id, long Term)[]? failedEntries = null) =>
+        wal.RegressFrontiersAfterFailedWriteAsync(minLogIndex, maxLogIndex, regressPresence, regressCommit, failedEntries);
 
     // Explicit forwards — both members carry interface default bodies (a no-op and a fallback to
     // GetCommitIndex) that would silently apply here if the adapter did not override them.

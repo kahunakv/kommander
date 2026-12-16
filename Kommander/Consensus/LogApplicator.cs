@@ -610,26 +610,6 @@ internal sealed class LogApplicator
         return InheritedDrainStatus.Covered;
     }
 
-    /// <summary>
-    /// Durably commits inherited prior-term entries the drain advanced over: writes their commit
-    /// markers via <see cref="IRaftWalFacade.EnqueueCommit"/> so the on-disk log converges with the
-    /// in-memory decision that they are committed. Without this, the entries stay Proposed on disk:
-    /// a leader crash re-loses the applied projection they back, and — worse — the backfill read
-    /// filters them out, so followers missing the range are shipped anchored batches that silently
-    /// skip it and the partition wedges (see the note at the collection site). Lazy like all commit
-    /// markers on the single-fsync path: the enqueue is not awaited for durability, and a
-    /// backpressure rejection only defers the repair to the next drain — delivery already happened,
-    /// so failing the drain over it would be strictly worse.
-    ///
-    /// OWNERSHIP: the list is handed to the WAL operation, which holds the REFERENCE until a
-    /// worker thread serializes it later — the caller must neither clear nor reuse it after this
-    /// call. An earlier version called <c>inherited.Clear()</c> here "for safety": the async write
-    /// then drained an empty payload, wrote nothing, and completed Success — the re-commit logged
-    /// as done while the rows stayed <c>Proposed</c> on disk, which is exactly the silent
-    /// leader-side wedge observed in Jepsen run 31766873204 (n3/p2, rows 180..181, 4.7k backfill
-    /// refusals). Every drain exit returns immediately after calling this, so no double-enqueue
-    /// is possible without the clear.
-    /// </summary>
     /// <summary>Monotonic tick of the last drain-hole error line, for the 1s log throttle.</summary>
     private long lastDrainHoleLogTicks;
 
@@ -664,10 +644,31 @@ internal sealed class LogApplicator
         return suppressed;
     }
 
-    private void EnqueueInheritedRecommitMarkers(List<RaftLog>? inherited)
+    /// <summary>
+    /// Durably commits inherited prior-term entries the drain advanced over: writes their commit
+    /// markers via <see cref="IRaftWalFacade.EnqueueCommit"/> so the on-disk log converges with the
+    /// in-memory decision that they are committed. Without this, the entries stay Proposed on disk:
+    /// a leader crash re-loses the applied projection they back, and — worse — the backfill read
+    /// filters them out, so followers missing the range are shipped anchored batches that silently
+    /// skip it and the partition wedges (see the note at the collection site). Lazy like all commit
+    /// markers on the single-fsync path: the enqueue is not awaited for durability, and a
+    /// backpressure rejection only records the ids for <see cref="RewriteUnwrittenMarkersAsync"/> —
+    /// delivery already happened, so failing the drain over it would be strictly worse. Returns
+    /// false on such a rejection.
+    ///
+    /// OWNERSHIP: the list is handed to the WAL operation, which holds the REFERENCE until a
+    /// worker thread serializes it later — the caller must neither clear nor reuse it after this
+    /// call. An earlier version called <c>inherited.Clear()</c> here "for safety": the async write
+    /// then drained an empty payload, wrote nothing, and completed Success — the re-commit logged
+    /// as done while the rows stayed <c>Proposed</c> on disk, which is exactly the silent
+    /// leader-side wedge observed in Jepsen run 31766873204 (n3/p2, rows 180..181, 4.7k backfill
+    /// refusals). Every drain exit returns immediately after calling this, so no double-enqueue
+    /// is possible without the clear.
+    /// </summary>
+    private bool EnqueueInheritedRecommitMarkers(List<RaftLog>? inherited)
     {
         if (inherited is null || inherited.Count == 0)
-            return;
+            return true;
 
         try
         {
@@ -678,16 +679,84 @@ internal sealed class LogApplicator
             proposals.TrackPending(operation.OperationId, pending);
 
             if (logger.IsEnabled(LogLevel.Information))
-                logger.LogInformation("[{LocalEndpoint}/{PartitionId}/{State}] Durably re-committing {Count} inherited prior-term entries ({First}..{Last})",
+                logger.LogInformation("[{LocalEndpoint}/{PartitionId}/{State}] Durably re-committing {Count} inherited or unmarked entries ({First}..{Last})",
                     host.LocalEndpoint, host.PartitionId, coreState.NodeState, inherited.Count, inherited[0].Id, inherited[^1].Id);
+
+            return true;
         }
         catch (Exception ex)
         {
-            logger.LogWarning("[{LocalEndpoint}/{PartitionId}/{State}] Could not enqueue durable re-commit of {Count} inherited entries ({Message}) — the on-disk range stays Proposed and unbackfillable until the next promotion retries.",
+            logger.LogWarning("[{LocalEndpoint}/{PartitionId}/{State}] Could not enqueue durable re-commit of {Count} inherited entries ({Message}) — the on-disk range stays Proposed and unbackfillable until this leader's next successful write retries it.",
                 host.LocalEndpoint, host.PartitionId, coreState.NodeState, inherited.Count, ex.Message);
+
+            foreach (RaftLog log in inherited)
+                unwrittenMarkers.Add(log.Id);
+
+            return false;
         }
     }
 
+    /// <summary>
+    /// Ids of committed entries whose commit marker this leader tried to write and could not. See
+    /// <see cref="RewriteUnwrittenMarkersAsync"/>. Ids only: the rows are read back from the log, so a
+    /// disk that stays full does not pin payloads here.
+    /// </summary>
+    private readonly SortedSet<long> unwrittenMarkers = [];
+
+    /// <summary>Whether a commit marker of this leader failed and was not written again yet.</summary>
+    public bool HasUnwrittenMarkers => unwrittenMarkers.Count > 0;
+
+    /// <summary>
+    /// Records the entries of a commit-marker write that failed after their commit took effect.
+    /// </summary>
+    public void NoteUnwrittenMarkers(RaftWalCompletion completion)
+    {
+        foreach ((long id, _) in completion.FailedEntries ?? [])
+            unwrittenMarkers.Add(id);
+    }
+
+    /// <summary>
+    /// Writes the commit markers that failed earlier again. The completion router calls it on a leader
+    /// after a successful write, which is the sign that the store accepts writes again.
+    ///
+    /// <para><b>Why a leader must do this itself.</b> A follower's lost marker heals when the leader
+    /// sends the entry again, but nobody sends a leader its own entries, and its applied cursor has
+    /// already passed them, so no drain returns to them. The row stays <c>Proposed</c> on the leader's
+    /// disk for the rest of its term. Three things then break: the leader cannot send the entry to a
+    /// follower that lacks it (the backfill read skips uncommitted rows), its commit frontier stays
+    /// below the entry, and its last checkpoint cannot rise over an unresolved row, so its log is
+    /// never compacted.</para>
+    ///
+    /// <para>Every recorded id was committed before its marker failed, and a committed entry is never
+    /// replaced, so a row that still reads <c>Proposed</c> there is that entry. A row that resolved in
+    /// the meantime is skipped. A marker that fails again is recorded again, and waits for the next
+    /// successful write, so a store that keeps refusing writes causes no loop.</para>
+    /// </summary>
+    public async Task RewriteUnwrittenMarkersAsync()
+    {
+        const int BatchSize = 512;
+
+        while (unwrittenMarkers.Count > 0)
+        {
+            long from = unwrittenMarkers.Min;
+            List<RaftLog> batch = await wal.GetRangeAllTypesAsync(from, BatchSize).ConfigureAwait(false);
+
+            List<RaftLog>? rewrite = null;
+            foreach (RaftLog log in batch)
+            {
+                if (log.Type is RaftLogType.Proposed or RaftLogType.ProposedCheckpoint && unwrittenMarkers.Contains(log.Id))
+                    (rewrite ??= []).Add(log);
+            }
+
+            // Everything the read covered is settled: written again below, resolved, or gone. A
+            // rejected enqueue records its ids again, and ends this attempt.
+            long through = batch.Count == 0 ? long.MaxValue : batch[^1].Id;
+            unwrittenMarkers.RemoveWhere(id => id <= through);
+
+            if (!EnqueueInheritedRecommitMarkers(rewrite))
+                return;
+        }
+    }
 
     /// <summary>
     /// The leader's delivery of a batch (committed or rolled-back entries) that has no unapplied

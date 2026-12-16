@@ -169,6 +169,24 @@ public sealed class SimulatedWAL : IWAL
     private readonly Dictionary<int, long> snapshotBoundary = new();
 
     /// <summary>
+    /// The last checkpoint a crash restores, for each partition whose current one is still inside the
+    /// fsync window. Absent means that the current value is durable.
+    ///
+    /// <para><b>Why the store tracks it.</b> A production store persists the last checkpoint as a value
+    /// of its own, in the same batch as the rows, and a restarted process reads that value. It does not
+    /// derive it from the rows. A crash here used to rebuild the store from its rows alone, which
+    /// derived the value again under the rule of the current code, so no simulated restart could open a
+    /// store whose last checkpoint disagrees with its rows.</para>
+    /// </summary>
+    private readonly Dictionary<int, long> priorLastCheckpoint = new();
+
+    /// <summary>
+    /// Stands for the last checkpoint value in the id lists of the fsync window
+    /// (<see cref="ridingEntries"/>, <see cref="PendingFsync"/>). No log entry has a negative id.
+    /// </summary>
+    private const long LastCheckpointKey = -1;
+
+    /// <summary>
     /// Partitions the out-of-space fault applies to, or null for every partition. A scenario
     /// almost always wants a scope: a fault that also hits partition 0 takes down the control plane,
     /// and the run then measures how a cluster dies rather than how Raft handles a bad disk.
@@ -466,6 +484,7 @@ public sealed class SimulatedWAL : IWAL
             AdvanceDurability(nowMilliseconds());
 
             Dictionary<int, List<RaftLog>> image = new();
+            Dictionary<int, long> durableLastCheckpoints = new();
             long lostEntries = 0;
 
             foreach (int partitionId in knownPartitions)
@@ -474,10 +493,24 @@ public sealed class SimulatedWAL : IWAL
                 foreach (RaftLog entry in inner.ReadLogsRange(partitionId, 0, int.MaxValue))
                     retained[entry.Id] = entry;
 
+                long durableLastCheckpoint =
+                    priorLastCheckpoint.TryGetValue(partitionId, out long priorCheckpoint)
+                        ? priorCheckpoint
+                        : inner.GetLastCheckpoint(partitionId);
+
+                if (durableLastCheckpoint > 0)
+                    durableLastCheckpoints[partitionId] = durableLastCheckpoint;
+
                 if (priorEntries.TryGetValue(partitionId, out Dictionary<long, RaftLog?>? window))
                 {
                     foreach ((long id, RaftLog? prior) in window)
                     {
+                        // A durable last checkpoint landed with, or after, the resolved version of every
+                        // row it covers. So that version is durable too, even when the row was
+                        // written again since and waits for another fsync.
+                        if (id <= durableLastCheckpoint && (prior is null || IsUnresolved(prior)))
+                            continue;
+
                         lostEntries++;
 
                         if (prior is null)
@@ -545,7 +578,7 @@ public sealed class SimulatedWAL : IWAL
             inner = new InMemoryWAL(logger);
 
             foreach ((int partitionId, List<RaftLog> entries) in image)
-                inner.Write([(partitionId, entries.Select(Copy).ToList())]);
+                RestoreImageLocked(partitionId, entries, durableLastCheckpoints.GetValueOrDefault(partitionId, -1));
 
             metadataMirror.Clear();
             foreach ((string key, string value) in durableMetadata)
@@ -556,6 +589,7 @@ public sealed class SimulatedWAL : IWAL
 
             priorEntries.Clear();
             priorMetadata.Clear();
+            priorLastCheckpoint.Clear();
             ridingEntries.Clear();
             ridingMetadata.Clear();
             inFlight.Clear();
@@ -564,6 +598,38 @@ public sealed class SimulatedWAL : IWAL
             entriesLostOnCrash += lostEntries;
         }
     }
+
+    /// <summary>
+    /// Puts the rows a crash left, and the last checkpoint it left, into the new inner store.
+    ///
+    /// <para>The value is set through the snapshot boundary call, the one public call that sets it
+    /// without a look at the rows, and the rows then replace the boundary row. A checkpoint row above
+    /// the value goes in first and alone: the inner store then finds its prefix absent and does not
+    /// raise the value, as the production store did not when that row landed.</para>
+    /// </summary>
+    private void RestoreImageLocked(int partitionId, List<RaftLog> entries, long lastCheckpoint)
+    {
+        if (lastCheckpoint > 0)
+            inner.InstallSnapshotBoundary(partitionId, lastCheckpoint, lastIncludedTerm: 0, sync: true);
+
+        for (int index = entries.Count - 1; index >= 0; index--)
+        {
+            if (entries[index].Type == RaftLogType.CommittedCheckpoint && entries[index].Id > lastCheckpoint)
+                inner.Write([(partitionId, [Copy(entries[index])])]);
+        }
+
+        inner.Write([(partitionId, entries
+            .Where(entry => entry.Type != RaftLogType.CommittedCheckpoint || entry.Id <= lastCheckpoint)
+            .Select(Copy)
+            .ToList())]);
+
+        // A repaired last checkpoint can name a compacted id, which has no row to replace the boundary.
+        if (lastCheckpoint > 0 && entries.TrueForAll(entry => entry.Id != lastCheckpoint))
+            inner.CompactLogsOlderThan(partitionId, lastCheckpoint + 1, int.MaxValue);
+    }
+
+    private static bool IsUnresolved(RaftLog entry) =>
+        entry.Type is RaftLogType.Proposed or RaftLogType.ProposedCheckpoint;
 
     /// <summary>
     /// Makes the next <see cref="Crash"/> turn the newest <paramref name="count"/> <c>Committed</c>
@@ -627,6 +693,7 @@ public sealed class SimulatedWAL : IWAL
 
             priorEntries.Clear();
             priorMetadata.Clear();
+            priorLastCheckpoint.Clear();
             metadataMirror.Clear();
             ridingEntries.Clear();
             ridingMetadata.Clear();
@@ -799,6 +866,10 @@ public sealed class SimulatedWAL : IWAL
                     CapturePriorEntry(partitionId, entry.Id);
             }
 
+            Dictionary<int, long> checkpointBefore = new();
+            foreach ((int partitionId, List<RaftLog> _) in logs)
+                checkpointBefore[partitionId] = inner.GetLastCheckpoint(partitionId);
+
             // The store keeps its own copies. See StoreCopies.
             RaftOperationStatus status = inner.Write(StoreCopies(logs), sync);
             if (status != RaftOperationStatus.Success)
@@ -815,6 +886,7 @@ public sealed class SimulatedWAL : IWAL
                 entriesWritten += entries.Count;
 
                 List<long> ids = entries.Select(entry => entry.Id).ToList();
+                TrackLastCheckpoint(partitionId, checkpointBefore[partitionId], ids);
 
                 if (sync)
                     ScheduleFsync(now, partitionId, ids);
@@ -926,6 +998,7 @@ public sealed class SimulatedWAL : IWAL
             if (status == RaftOperationStatus.Success)
             {
                 priorEntries.Remove(partitionId);
+                priorLastCheckpoint.Remove(partitionId);
                 ridingEntries.Remove(partitionId);
                 compactedThrough.Remove(partitionId);
                 snapshotBoundary.Remove(partitionId);
@@ -1017,7 +1090,20 @@ public sealed class SimulatedWAL : IWAL
             AdvanceDurability(now);
 
             knownPartitions.Add(partitionId);
-            CapturePriorEntry(partitionId, snapshotIndex);
+
+            long checkpointBefore = inner.GetLastCheckpoint(partitionId);
+
+            // The install drops the unresolved rows below the boundary in the same batch as the
+            // boundary itself. A crash before that batch is durable therefore brings back both, unlike
+            // the other deletions of this store: such a row can be one that this node acknowledged.
+            List<long> ids = inner.ReadLogsRange(partitionId, 0)
+                .Where(entry => entry.Id < snapshotIndex && IsUnresolved(entry))
+                .Select(entry => entry.Id)
+                .ToList();
+            ids.Add(snapshotIndex);
+
+            foreach (long id in ids)
+                CapturePriorEntry(partitionId, id);
 
             (RaftOperationStatus status, bool suffixTruncated) =
                 inner.InstallSnapshotBoundary(partitionId, snapshotIndex, lastIncludedTerm, sync);
@@ -1031,8 +1117,10 @@ public sealed class SimulatedWAL : IWAL
             if (suffixTruncated)
             {
                 truncations++;
-                DropVanishedTracking(partitionId);
+                DropVanishedTracking(partitionId, deletedWithBoundary: ids);
             }
+
+            TrackLastCheckpoint(partitionId, checkpointBefore, ids);
 
             // The same rule the inner store applies to its last checkpoint: a truncating install
             // resets the boundary, a retaining one can only raise it.
@@ -1043,12 +1131,12 @@ public sealed class SimulatedWAL : IWAL
             if (sync)
             {
                 syncWrites++;
-                ScheduleFsync(now, partitionId, [snapshotIndex]);
+                ScheduleFsync(now, partitionId, ids);
             }
             else
             {
                 nonSyncWrites++;
-                Ride(partitionId, [snapshotIndex]);
+                Ride(partitionId, ids);
             }
 
             return (status, suffixTruncated);
@@ -1151,6 +1239,48 @@ public sealed class SimulatedWAL : IWAL
         lock (gate)
             return inner.GetLastCheckpoint(partitionId);
     }
+
+    /// <inheritdoc />
+    public void CertifyResolvedThrough(int partitionId, long logIndex)
+    {
+        lock (gate)
+            inner.CertifyResolvedThrough(partitionId, logIndex);
+    }
+
+    /// <inheritdoc />
+    public long RepairLastCheckpoint(int partitionId, long certifiedThrough)
+    {
+        lock (gate)
+        {
+            long before = inner.GetLastCheckpoint(partitionId);
+            long repaired = inner.RepairLastCheckpoint(partitionId, certifiedThrough);
+
+            if (repaired != before)
+            {
+                lastCheckpointRepairs++;
+
+                // Durable at once, like a deletion. A crash that lost it would only repair it again.
+                priorLastCheckpoint.Remove(partitionId);
+            }
+
+            return repaired;
+        }
+    }
+
+    /// <summary>
+    /// How many restores found a last checkpoint that covered an unresolved row and lowered it. The
+    /// store rule keeps this at zero: anything else means that a write raised one wrongly.
+    /// </summary>
+    public long LastCheckpointRepairs
+    {
+        get
+        {
+            lock (gate)
+                return lastCheckpointRepairs;
+        }
+    }
+
+    private long lastCheckpointRepairs;
 
     /// <summary>
     /// The floor from this store's own record of what compaction removed, not the inner store's:
@@ -1374,6 +1504,20 @@ public sealed class SimulatedWAL : IWAL
     }
 
     /// <summary>
+    /// Puts the last checkpoint into the fsync window of the write that just raised it, with the same
+    /// first-capture rule as <see cref="CapturePriorEntry"/>. Only a truncation lowers it, and a
+    /// deletion is durable at once here (see <see cref="DropVanishedTracking"/>).
+    /// </summary>
+    private void TrackLastCheckpoint(int partitionId, long before, List<long> ids)
+    {
+        if (inner.GetLastCheckpoint(partitionId) <= before)
+            return;
+
+        priorLastCheckpoint.TryAdd(partitionId, before);
+        ids.Add(LastCheckpointKey);
+    }
+
+    /// <summary>
     /// Schedules the fsync that makes <paramref name="logIds"/> durable, and sweeps every write that
     /// was waiting for a carrier into it. That sweep is the single-fsync contract: a sync-off batch
     /// is durable once some later durable write on its partition lands.
@@ -1421,6 +1565,9 @@ public sealed class SimulatedWAL : IWAL
             if (pending.DurableAtMilliseconds > now)
                 continue;
 
+            if (pending.LogIds.Contains(LastCheckpointKey) && !IsRiding(pending.PartitionId, LastCheckpointKey))
+                priorLastCheckpoint.Remove(pending.PartitionId);
+
             if (priorEntries.TryGetValue(pending.PartitionId, out Dictionary<long, RaftLog?>? window))
             {
                 foreach (long id in pending.LogIds)
@@ -1461,16 +1608,27 @@ public sealed class SimulatedWAL : IWAL
 
     /// <summary>
     /// Forgets the window for every tracked id the store no longer holds. Deletion is durable here,
-    /// so a crash must not bring a truncated or compacted entry back.
+    /// so a crash must not bring a truncated or compacted entry back. The exception is
+    /// <paramref name="deletedWithBoundary"/>, the ids a snapshot install deletes in the batch of its
+    /// boundary.
     /// </summary>
-    private void DropVanishedTracking(int partitionId)
+    private void DropVanishedTracking(int partitionId, List<long>? deletedWithBoundary = null)
     {
+        // The store lowers the last checkpoint in the same batch as the deletes, so a crash must not
+        // bring back a higher one either.
+        long lastCheckpoint = inner.GetLastCheckpoint(partitionId);
+        if (priorLastCheckpoint.TryGetValue(partitionId, out long prior) && prior > lastCheckpoint)
+            priorLastCheckpoint[partitionId] = lastCheckpoint;
+
         if (!priorEntries.TryGetValue(partitionId, out Dictionary<long, RaftLog?>? window) || window.Count == 0)
             return;
 
         List<long> gone = [];
         foreach (long id in window.Keys)
         {
+            if (deletedWithBoundary is not null && deletedWithBoundary.Contains(id))
+                continue;
+
             List<RaftLog> found = inner.ReadLogsRange(partitionId, id, 1);
             if (found.Count == 0 || found[0].Id != id)
                 gone.Add(id);

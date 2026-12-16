@@ -181,7 +181,7 @@ public sealed class TestSnapshotInstallTombstoneRun
         {
             using RocksDbWAL wal = SeedAndInstall(path);
 
-            Assert.Equal(RaftOperationStatus.Success, wal.Write([(Partition, Rows(Boundary + 1, Boundary + 4, BoundaryTerm, RaftLogType.Proposed))]));
+            Assert.Equal(RaftOperationStatus.Success, wal.Write([(Partition, Rows(Boundary + 1, Boundary + 4, BoundaryTerm, RaftLogType.Committed))]));
 
             using PerfContext perf = new();
             perf.Reset();

@@ -23,10 +23,13 @@ public sealed class TestFailedCompletionFrontierRepair
     private sealed class RecordingWal : IRaftWalFacade
     {
         public readonly List<(long Min, long Max, bool Presence, bool Commit)> Regressions = [];
+        public (long Id, long Term)[]? LastFailedEntries;
 
-        public ValueTask RegressFrontiersAfterFailedWriteAsync(long minLogIndex, long maxLogIndex, bool regressPresence, bool regressCommit)
+        public ValueTask RegressFrontiersAfterFailedWriteAsync(
+            long minLogIndex, long maxLogIndex, bool regressPresence, bool regressCommit, (long Id, long Term)[]? failedEntries = null)
         {
             Regressions.Add((minLogIndex, maxLogIndex, regressPresence, regressCommit));
+            LastFailedEntries = failedEntries;
             return ValueTask.CompletedTask;
         }
 
@@ -141,6 +144,26 @@ public sealed class TestFailedCompletionFrontierRepair
             (_, _, bool presence, bool commit) = Assert.Single(wal.Regressions);
             Assert.True(presence);
             Assert.True(commit);
+        }
+    }
+
+    /// <summary>
+    /// The repair gets the exact entries of the failed write. It needs them to tell a commit marker,
+    /// which loses nothing when it fails, from a first write.
+    /// </summary>
+    [Fact]
+    public async Task FailedFollowerAppend_HandsItsEntriesToTheRepair()
+    {
+        (RaftPartitionExecutor executor, RecordingWal wal) = BuildExecutor();
+        using (executor)
+        {
+            (long, long)[] entries = [(5, 2), (7, 3)];
+
+            await executor.Ask(
+                Request(Completion(WALWriteOperationType.FollowerAppend, RaftOperationStatus.Errored) with { FailedEntries = entries }),
+                TestContext.Current.CancellationToken);
+
+            Assert.Equal(entries, wal.LastFailedEntries);
         }
     }
 

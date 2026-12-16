@@ -777,23 +777,28 @@ public class SqliteWAL : IWAL, IDisposable
                                 // Persist the last-checkpoint id in the SAME transaction as the log rows so
                                 // it is durable atomically. max() with the existing value so an out-of-order
                                 // lower checkpoint cannot regress the recorded id. The recorded id is trusted
-                                // as an applied/compacted certificate for its whole prefix (restore seeding,
+                                // as a committed/compacted certificate for its whole prefix (restore seeding,
                                 // the apply drains' compacted-below-floor skip, compaction), so it may only
-                                // advance when every id up to the checkpoint is present here — a checkpoint
-                                // row broadcast over a replication gap lands as a plain row and the floor
-                                // advances once a later checkpoint finds the gap backfilled. The count query
-                                // runs inside the transaction, so rows upserted just above are visible.
+                                // advance over ids that are present and resolved here — see
+                                // CheckpointPrefixScan. A checkpoint row that lands over a replication gap, or
+                                // over a row whose commit marker this node lost, lands as a plain row and the
+                                // recorded id advances once a later checkpoint finds the prefix resolved. The
+                                // walk runs inside the transaction, so rows upserted just above are visible.
                                 if (batchMaxCheckpoint >= 0)
                                 {
                                     long currentFloor = ReadCheckpointInTransaction(shard, transaction, partitionId);
                                     if (batchMaxCheckpoint > currentFloor)
                                     {
-                                        if (CheckpointPrefixPresentInTransaction(shard, transaction, partitionId, currentFloor, batchMaxCheckpoint))
-                                            UpsertCheckpointInTransaction(shard, transaction, partitionId, batchMaxCheckpoint);
-                                        else
-                                            logger.LogWarning(
-                                                "Withholding last-checkpoint advance for partition {Partition}: checkpoint {CheckpointId} landed over a gap (floor {Floor}); the floor advances when a later checkpoint finds the gap backfilled",
-                                                partitionId, batchMaxCheckpoint, currentFloor);
+                                        CheckpointPrefixScan scan = ScanCheckpointPrefixInTransaction(
+                                            shard, transaction, partitionId, currentFloor, batchMaxCheckpoint);
+
+                                        if (scan.HighestCertified > currentFloor)
+                                            UpsertCheckpointInTransaction(shard, transaction, partitionId, scan.HighestCertified);
+
+                                        if (scan.NextId <= batchMaxCheckpoint)
+                                            logger.LogWarnLastCheckpointWithheld(
+                                                partitionId, batchMaxCheckpoint, scan.NextId, scan.StopReason,
+                                                Math.Max(scan.HighestCertified, currentFloor));
                                     }
                                 }
                             }
@@ -906,6 +911,7 @@ public class SqliteWAL : IWAL, IDisposable
                     DeleteCheckpointInTransaction(shard, transaction, partitionId);
 
                     transaction.Commit();
+                    resolvedThrough.TryRemove(partitionId, out _);
                 }
                 catch
                 {
@@ -957,6 +963,7 @@ public class SqliteWAL : IWAL, IDisposable
                     AdjustCheckpointAfterTruncation(shard, transaction, partitionId, afterLogId);
 
                     transaction.Commit();
+                    ClampResolvedThrough(partitionId, afterLogId);
                     return RaftOperationStatus.Success;
                 }
                 catch
@@ -1072,6 +1079,7 @@ public class SqliteWAL : IWAL, IDisposable
                     }
 
                     transaction.Commit();
+                    ClampResolvedThrough(partitionId, afterLogId);
                     return (RaftOperationStatus.Success, maxLogId);
                 }
                 catch
@@ -1145,6 +1153,19 @@ public class SqliteWAL : IWAL, IDisposable
                         suffixTruncated = removed > 0;
                     }
 
+                    // The snapshot replaces every row below the boundary that never resolved here, so
+                    // drop them: an unresolved row under a last checkpoint then only ever means a
+                    // checkpoint that was raised wrongly (see RepairLastCheckpoint).
+                    using (SqliteCommand dropUnresolved = new(
+                        "DELETE FROM logs WHERE partitionId = @partitionId AND id < @snapshotIndex AND " + UnresolvedRowSql,
+                        shard.Connection))
+                    {
+                        dropUnresolved.Transaction = transaction;
+                        dropUnresolved.Parameters.AddWithValue("@partitionId", partitionId);
+                        dropUnresolved.Parameters.AddWithValue("@snapshotIndex", snapshotIndex);
+                        dropUnresolved.ExecuteNonQuery();
+                    }
+
                     SqliteCommand upsert = GetOrCreatePreparedUpsert(shard);
                     upsert.Transaction = transaction;
                     try
@@ -1171,6 +1192,10 @@ public class SqliteWAL : IWAL, IDisposable
                     UpsertCheckpointInTransaction(shard, transaction, partitionId, newCheckpoint);
 
                     transaction.Commit();
+
+                    if (suffixTruncated)
+                        ClampResolvedThrough(partitionId, snapshotIndex);
+
                     return (RaftOperationStatus.Success, suffixTruncated);
                 }
                 catch
@@ -1381,29 +1406,164 @@ public class SqliteWAL : IWAL, IDisposable
     }
 
     /// <summary>
-    /// True when every log id in <c>(floorExclusive, checkpointId]</c> exists for the partition —
-    /// the contiguity certificate a last-checkpoint advance requires (see the call site in
-    /// <c>Write</c>). A floor of <c>-1</c> anchors the count at id 1. Runs inside
-    /// <paramref name="transaction"/>, so rows upserted by the same batch count as present.
-    /// Not a prepared/cached command: checkpoints are rare (once per checkpoint interval).
+    /// Walks the rows in <c>(currentCheckpoint, newCheckpoint]</c> and answers how far the last
+    /// checkpoint may rise (see <see cref="CheckpointPrefixScan"/>). Runs inside
+    /// <paramref name="transaction"/>, so rows upserted by the same batch count. The caller holds
+    /// <see cref="ShardDatabase.Lock"/>.
     /// </summary>
-    private static bool CheckpointPrefixPresentInTransaction(
-        ShardDatabase shard, SqliteTransaction transaction, int partitionId, long floorExclusive, long checkpointId)
+    private CheckpointPrefixScan ScanCheckpointPrefixInTransaction(
+        ShardDatabase shard, SqliteTransaction transaction, int partitionId, long currentCheckpoint, long newCheckpoint)
     {
-        long fromExclusive = Math.Max(floorExclusive, 0);
-        if (checkpointId <= fromExclusive)
-            return true;
+        CheckpointPrefixScan scan = new(currentCheckpoint, resolvedThrough.GetValueOrDefault(partitionId, -1));
 
         using SqliteCommand command = new(
-            "SELECT COUNT(*) FROM logs WHERE partitionId = @partitionId AND id > @fromExclusive AND id <= @checkpointId",
+            "SELECT id, type FROM logs WHERE partitionId = @partitionId AND id >= @from AND id <= @to ORDER BY id",
             shard.Connection,
             transaction);
         command.Parameters.AddWithValue("@partitionId", partitionId);
-        command.Parameters.AddWithValue("@fromExclusive", fromExclusive);
-        command.Parameters.AddWithValue("@checkpointId", checkpointId);
+        command.Parameters.AddWithValue("@from", scan.NextId);
+        command.Parameters.AddWithValue("@to", newCheckpoint);
 
-        long present = Convert.ToInt64(command.ExecuteScalar());
-        return present >= checkpointId - fromExclusive;
+        using SqliteDataReader reader = command.ExecuteReader();
+        while (reader.Read())
+        {
+            RaftLogType type = reader.IsDBNull(1) ? RaftLogType.Proposed : (RaftLogType)reader.GetInt32(1);
+            if (!scan.Visit(reader.GetInt64(0), type))
+                break;
+        }
+
+        return scan;
+    }
+
+    /// <summary>
+    /// Ids the Raft layer certified as committed whatever their stored type says, per partition. See
+    /// <see cref="CertifyResolvedThrough"/>. Read and written under the partition's
+    /// <see cref="ShardDatabase.Lock"/>; concurrent because partitions of other shards share it.
+    /// </summary>
+    private readonly ConcurrentDictionary<int, long> resolvedThrough = new();
+
+    /// <inheritdoc/>
+    public void CertifyResolvedThrough(int partitionId, long logIndex)
+    {
+        ShardDatabase? shard = TryOpenShard(ShardOf(partitionId));
+        if (shard is null)
+            return;
+
+        lock (shard.Lock)
+            resolvedThrough[partitionId] = Math.Max(resolvedThrough.GetValueOrDefault(partitionId, -1), logIndex);
+    }
+
+    /// <summary>
+    /// Lowers the certified prefix to a truncation cut: a row written later at a truncated id is a new
+    /// row. The caller holds <see cref="ShardDatabase.Lock"/>.
+    /// </summary>
+    private void ClampResolvedThrough(int partitionId, long afterLogId)
+    {
+        if (resolvedThrough.TryGetValue(partitionId, out long certified) && certified > afterLogId)
+            resolvedThrough[partitionId] = afterLogId;
+    }
+
+    /// <inheritdoc/>
+    public long RepairLastCheckpoint(int partitionId, long certifiedThrough)
+    {
+        ShardDatabase? shard = TryOpenShard(ShardOf(partitionId));
+        if (shard is null)
+            return -1;
+
+        lock (shard.Lock)
+        {
+            if (disposed)
+                return -1;
+
+            long lastCheckpoint = GetLastCheckpointInternal(shard, partitionId);
+            if (lastCheckpoint <= 0)
+                return lastCheckpoint;
+
+            try
+            {
+                // The common answer is "none": one walk over the retained rows below the last checkpoint.
+                if (FirstUnresolvedBelow(shard, partitionId, certifiedThrough, lastCheckpoint) < 0)
+                    return lastCheckpoint;
+
+                // An installed snapshot boundary covers every row below it, so look again above it.
+                long boundary = ScalarId(shard, partitionId, lastCheckpoint,
+                    "SELECT MAX(id) FROM logs WHERE partitionId = @partitionId AND id <= @upper AND type = 3 "
+                    + "AND COALESCE(timePhysical, 0) = 0 AND COALESCE(timeCounter, 0) = 0");
+
+                long unresolved = FirstUnresolvedBelow(
+                    shard, partitionId, Math.Max(certifiedThrough, boundary), lastCheckpoint);
+                if (unresolved < 0)
+                    return lastCheckpoint;
+
+                long repaired = ScalarId(shard, partitionId, unresolved - 1,
+                    "SELECT MAX(id) FROM logs WHERE partitionId = @partitionId AND id <= @upper AND type = 3");
+
+                // No checkpoint row is left below it: the compacted prefix is then all that is certified.
+                if (repaired < 0)
+                    repaired = ScalarId(shard, partitionId, unresolved,
+                        "SELECT MIN(id) - 1 FROM logs WHERE partitionId = @partitionId AND id <= @upper");
+                if (repaired <= 0)
+                    repaired = -1;
+
+                using SqliteTransaction transaction = shard.Connection.BeginTransaction();
+                try
+                {
+                    if (repaired > 0)
+                        UpsertCheckpointInTransaction(shard, transaction, partitionId, repaired);
+                    else
+                        DeleteCheckpointInTransaction(shard, transaction, partitionId);
+
+                    transaction.Commit();
+                }
+                catch
+                {
+                    transaction.Rollback();
+                    throw;
+                }
+
+                logger.LogWarnLastCheckpointRepaired(partitionId, lastCheckpoint, unresolved, repaired);
+
+                return repaired;
+            }
+            catch (Exception ex)
+            {
+                logger.LogError("RepairLastCheckpoint({PartitionId}): {Message}", partitionId, ex.Message);
+                return lastCheckpoint;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Matches <see cref="CheckpointPrefixScan.IsUnresolved"/>: <see cref="RaftLogType.Proposed"/> (0),
+    /// <see cref="RaftLogType.ProposedCheckpoint"/> (2), or a row with no type, which reads as proposed.
+    /// </summary>
+    private const string UnresolvedRowSql = "(type IS NULL OR type IN (0, 2))";
+
+    /// <summary>
+    /// Lowest id in <c>(aboveId, belowId)</c> whose row is neither committed nor rolled back, or -1.
+    /// The caller holds <see cref="ShardDatabase.Lock"/>.
+    /// </summary>
+    private static long FirstUnresolvedBelow(ShardDatabase shard, int partitionId, long aboveId, long belowId)
+    {
+        using SqliteCommand command = new(
+            "SELECT id FROM logs WHERE partitionId = @partitionId AND id > @above AND id < @below "
+            + "AND " + UnresolvedRowSql + " ORDER BY id LIMIT 1",
+            shard.Connection);
+        command.Parameters.AddWithValue("@partitionId", partitionId);
+        command.Parameters.AddWithValue("@above", aboveId);
+        command.Parameters.AddWithValue("@below", belowId);
+        object? result = command.ExecuteScalar();
+        return result is null or DBNull ? -1 : Convert.ToInt64(result);
+    }
+
+    /// <summary>Runs a query that answers one id at or below <paramref name="upper"/>; -1 for no row.</summary>
+    private static long ScalarId(ShardDatabase shard, int partitionId, long upper, string sql)
+    {
+        using SqliteCommand command = new(sql, shard.Connection);
+        command.Parameters.AddWithValue("@partitionId", partitionId);
+        command.Parameters.AddWithValue("@upper", upper);
+        object? result = command.ExecuteScalar();
+        return result is null or DBNull ? -1 : Convert.ToInt64(result);
     }
 
     /// <summary>Upserts the persisted last-checkpoint id for a partition inside <paramref name="transaction"/>.</summary>

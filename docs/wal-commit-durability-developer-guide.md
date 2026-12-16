@@ -300,7 +300,15 @@ from an asynchronous broadcast and can crash between the entry and its marker. R
 same in both modes, and `RaftWriteAhead.CompleteRestoreAsync` reconstructs the frontier conservatively.
 
 - `commitIndex = (highest contiguous committed prefix) + 1` is the **safe lower bound**. A lost marker
-  stops the prefix. A durable `CommittedCheckpoint` certifies the prefix below it and jumps it.
+  stops the prefix. The recorded last checkpoint certifies the prefix below it and jumps it.
+- **The last checkpoint rises only over resolved rows.** When a `CommittedCheckpoint` row lands, the store
+  raises `IWAL.GetLastCheckpoint` to the highest checkpoint row with no absent, `Proposed` or
+  `ProposedCheckpoint` row below it. A checkpoint above a lost marker is stored, but it certifies nothing
+  until a later checkpoint finds the marker in place. With a manual proposal always in flight, the last
+  checkpoint follows one checkpoint behind.
+- **A restore repairs a last checkpoint that covers an unresolved row.** Earlier releases could record one.
+  `IWAL.RepairLastCheckpoint` lowers it before the replay, and logs a warning. The leader then sends the
+  uncommitted range again. Rows through the application's durable floor are exempt.
 - `proposeIndex = maxLogId + 1` preserves the durable `Proposed` tail. Its ids are not reused, which
   prevents the overwrite of an acknowledged entry. An unacknowledged entry is not promoted to committed.
 
@@ -367,7 +375,10 @@ backend, which has an error state of its own.
 1. **Writes fail as a status.** `RocksDbWAL.Write` returns `Errored`. The Raft layer regresses its
    in-memory presence and commit frontiers to the durable log for the failed range
    (`RaftWriteAhead.RegressFrontiersAfterFailedWriteAsync`). The node does not advertise entries it does
-   not have. An acknowledged entry is synced on a quorum and is not lost.
+   not have. An acknowledged entry is synced on a quorum and is not lost. The commit frontier drops below
+   the whole range. The presence frontier drops only below the first entry that the disk lacks: a failed
+   commit marker leaves its row in place, and a row above the presence frontier can be truncated after an
+   election. A leader writes its own failed markers again after its next successful write.
 2. **Elections pause.** `IWAL.PersistHardState` persists the term and the vote, and returns `false` on a
    full disk. An election attempt that cannot record its term and self-vote is abandoned before any
    `RequestVote` is sent, and the node returns to `Follower`. A vote that cannot be recorded is withheld,
@@ -670,7 +681,8 @@ Kommander.Tests/
 3. **Preserve the durable `Proposed` tail on restart.** `proposeIndex = maxLogId + 1`. A later propose
    must not reuse ids that an acknowledged entry with a lost marker occupies.
 4. **Recover only the *contiguous* committed prefix.** Recovery must stop the committed prefix at the gap
-   that a lost marker leaves. Re-supply or re-commit fills the rest.
+   that a lost marker leaves. Re-supply or re-commit fills the rest. This includes a gap below a
+   checkpoint: a store must not raise its last checkpoint over an unresolved row.
 5. **Flag-off means always sync.** With `WalSingleFsyncCommit = false` all WAL batches sync, and the client
    ack waits for the commit sync. Recovery is identical in both modes.
 

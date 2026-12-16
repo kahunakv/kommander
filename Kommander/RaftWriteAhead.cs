@@ -642,10 +642,17 @@ public sealed class RaftWriteAhead
         {
             restoreCompactionFloor = walAdapter.GetCompactionFloor(partition.PartitionId);
 
+            // Before anything reads the last checkpoint: a store written by an earlier release can hold
+            // one that covers a row this node never learned was committed, and everything below trusts
+            // it (see IWAL.RepairLastCheckpoint). An entry the application already holds needs no
+            // repair, except on the system partition, where the application floor certifies nothing
+            // about the coordinator.
+            long certifiedByApplication = partition.PartitionId == RaftSystemConfig.SystemPartition ? -1 : durablyApplied;
+            lastCheckpoint = walAdapter.RepairLastCheckpoint(partition.PartitionId, certifiedByApplication);
+
             if (durablyApplied < 0)
                 return walAdapter.ReadLogs(partition.PartitionId);
 
-            lastCheckpoint = walAdapter.GetLastCheckpoint(partition.PartitionId);
             replayFloor = durablyApplied + 1;
 
             // Floor below the checkpoint: widen. Unbounded range read from the floor — the same
@@ -671,7 +678,13 @@ public sealed class RaftWriteAhead
             {
                 (softFloorTerm, softFloorTime) = walAdapter.GetTermAndTimeAt(partition.PartitionId, durablyApplied);
                 if (softFloorTerm > 0)
+                {
+                    // The rows through the floor are committed even when a crash took their markers, and
+                    // the leader never sends them again. Tell the store, or the first unresolved one
+                    // would hold every later checkpoint back.
+                    walAdapter.CertifyResolvedThrough(partition.PartitionId, durablyApplied);
                     return walAdapter.ReadLogsRange(partition.PartitionId, replayFloor);
+                }
 
                 softFloorTerm = -1;
                 softFloorTime = HLCTimestamp.Zero;
@@ -809,14 +822,28 @@ public sealed class RaftWriteAhead
                     manager.LocalEndpoint, partition.PartitionId, compactionCertified);
         }
 
-        // The persisted last-checkpoint id only advances when the checkpoint's whole prefix was
-        // contiguously present at land time (see RocksDbWAL.VerifyCheckpointPrefixPresent). A
-        // CommittedCheckpoint ROW above this floor therefore landed over a replication gap this
-        // node never backfilled before the crash: it certifies nothing here, and letting it jump
-        // the frontiers would advertise election freshness for — and mark as applied — entries
-        // this node does not hold. Such a row extends the chains only contiguously, like any
-        // other entry.
+        // The persisted last-checkpoint id only advances over a prefix whose every id is present and
+        // resolved (see CheckpointPrefixScan), and LoadRestoreLogsAsync lowered one that an earlier
+        // release raised over an unresolved row. A CommittedCheckpoint ROW above this id therefore
+        // landed over a replication gap, or over a row whose commit this node never learned: it
+        // certifies nothing here, and letting it jump the frontiers would advertise election freshness
+        // for — and mark as applied — entries this node does not hold or never delivered. Such a row
+        // extends the chains only contiguously, like any other entry.
         long certifiedCheckpointFloor = await GetLastCheckpointAsync().ConfigureAwait(false);
+
+        // The certificate can outlive its row: a repaired last checkpoint stands at the end of the
+        // compacted prefix when no checkpoint row is left there, and a store that does not record its
+        // compaction floor gives the seed above nothing. The rows that follow it directly still chain
+        // from it. Term 0 for the reason given above.
+        if (certifiedCheckpointFloor > contiguousPresent && logs.Count > 0 && logs[0].Id == certifiedCheckpointFloor + 1)
+        {
+            maxLogId = Math.Max(maxLogId, certifiedCheckpointFloor);
+            contiguousCommitted = certifiedCheckpointFloor;
+            contiguousCommittedTerm = 0;
+            contiguousPresent = certifiedCheckpointFloor;
+            contiguousPresentTerm = 0;
+            any = true;
+        }
 
         // Maximum HLC timestamp across every restored entry (any type): Proposed entries carry
         // emitted timestamps too, so they participate in the clock floor below. A narrowed read starts
@@ -855,9 +882,10 @@ public sealed class RaftWriteAhead
                 case RaftLogType.CommittedCheckpoint:
                     // A checkpoint certifies the whole prefix ≤ its id is committed (it is the durable
                     // recovery anchor), so it may jump the contiguous frontier — again only when the
-                    // persisted floor attests its prefix was present; an over-gap row extends the
-                    // chain contiguously like a plain Committed entry, including the term-inversion
-                    // stop below (a certified checkpoint was verified at land time and is exempt).
+                    // persisted last checkpoint attests its prefix was present and resolved; a row
+                    // above that extends the chain contiguously like a plain Committed entry,
+                    // including the term-inversion stop below (a certified checkpoint was verified at
+                    // land time and is exempt).
                     if (log.Id <= certifiedCheckpointFloor
                         ? log.Id > contiguousCommitted
                         : log.Id == contiguousCommitted + 1
@@ -1989,13 +2017,22 @@ public sealed class RaftWriteAhead
     /// win an election with a short log, and acks heartbeats with a commit frontier the leader
     /// then trusts to skip backfill.
     ///
-    /// <para>The regression is deliberately conservative: both clamps go to the failed range's
-    /// LOWEST id, so a durable entry above the range stops being advertised too. Under-advertising
-    /// durable entries is always safe — it can only lose elections and invite re-shipment
-    /// (idempotent puts) — while over-advertising undoes quorum. A follower heals through
-    /// backfill: the leader sees the low ack and re-ships, and the re-enqueue re-advances the
-    /// frontier. A leader heals on restart, when <see cref="CompleteRestoreAsync"/> recomputes
-    /// the frontiers from on-disk contiguity.</para>
+    /// <para><b>The commit clamp goes to the failed range's lowest id.</b> Reporting too low a commit
+    /// frontier is safe: the leader sees the low ack and sends the range again, and the re-enqueue
+    /// advances the frontier. A leader writes its own failed commit markers again (see
+    /// <c>LogApplicator.RewriteUnwrittenMarkersAsync</c>).</para>
+    ///
+    /// <para><b>The presence clamp goes to the lowest id the disk really lacks.</b> Reporting too low a
+    /// presence frontier is NOT safe. The promotion gate reads rows above the frontier as orphans
+    /// behind a hole, and after its grace it truncates them. A commit marker rewrites a row that an
+    /// earlier write already stored, so a failed marker loses nothing; counted as a lost row on both
+    /// followers of a dead leader, it made the new leader delete an entry that the old one had
+    /// acknowledged to its client. So each entry of the failed write
+    /// (<paramref name="failedEntries"/>) is compared with the disk. The disk holds it when the stored
+    /// row has the same id and the same term, or when it was compacted below the last checkpoint. A
+    /// first write that failed left no row, and a failed replacement left another term's row: both
+    /// still lower the frontier. Without the entries, or when the read fails, the whole range counts
+    /// as lost.</para>
     ///
     /// <para>The propose ALLOCATOR (<c>proposeIndex</c>) is deliberately NOT regressed: it must
     /// stay monotonic (see <see cref="SeedProposeAllocator"/>) or a later propose reissues ids a
@@ -2007,7 +2044,8 @@ public sealed class RaftWriteAhead
     /// pair degrades to 0 (the "empty log" term) on any read failure, which only makes this node
     /// less electable, never more.</para>
     /// </summary>
-    public async ValueTask RegressFrontiersAfterFailedWriteAsync(long minLogIndex, long maxLogIndex, bool regressPresence, bool regressCommit)
+    public async ValueTask RegressFrontiersAfterFailedWriteAsync(
+        long minLogIndex, long maxLogIndex, bool regressPresence, bool regressCommit, (long Id, long Term)[]? failedEntries = null)
     {
         if (minLogIndex < 0)
             return;
@@ -2015,11 +2053,15 @@ public sealed class RaftWriteAhead
         if (maxLogIndex < minLogIndex)
             maxLogIndex = minLogIndex;
 
+        HashSet<long>? heldOnDisk = regressPresence && failedEntries is not null
+            ? await FindEntriesHeldOnDiskAsync(failedEntries).ConfigureAwait(false)
+            : null;
+
         // Drop the failed range from the over-gap buffers first, so a buffered id can never
         // re-certify an entry the disk refused when the frontier later drains over it.
         for (long id = minLogIndex; id <= maxLogIndex; id++)
         {
-            if (regressPresence)
+            if (regressPresence && (heldOnDisk is null || !heldOnDisk.Contains(id)))
                 pendingPresent.Remove(id);
             if (regressCommit)
                 pendingResolved.Remove(id);
@@ -2029,20 +2071,31 @@ public sealed class RaftWriteAhead
         if (commitRegressed)
             commitIndex = minLogIndex;
 
-        bool presenceRegressed = regressPresence && presentIndex > minLogIndex;
+        long lowestLost = minLogIndex;
+        if (heldOnDisk is not null)
+        {
+            lowestLost = long.MaxValue;
+            foreach ((long id, _) in failedEntries!)
+            {
+                if (id < lowestLost && !heldOnDisk.Contains(id))
+                    lowestLost = id;
+            }
+        }
+
+        bool presenceRegressed = regressPresence && presentIndex > lowestLost;
         if (presenceRegressed)
         {
-            presentIndex = minLogIndex;
+            presentIndex = lowestLost;
 
             // The entry now at the frontier is the durable one below the failed range; re-read
             // its term so the advertised (term, index) freshness pair describes a real on-disk
             // entry instead of the entry that failed to persist.
             long termAtFrontier = 0;
-            if (minLogIndex - 1 > 0)
+            if (lowestLost - 1 > 0)
             {
                 try
                 {
-                    long storedTerm = await GetAnyTermAtAsync(minLogIndex - 1).ConfigureAwait(false);
+                    long storedTerm = await GetAnyTermAtAsync(lowestLost - 1).ConfigureAwait(false);
                     if (storedTerm > 0)
                         termAtFrontier = storedTerm;
                 }
@@ -2050,7 +2103,7 @@ public sealed class RaftWriteAhead
                 {
                     logger.LogWarning(
                         "[{Endpoint}/{Partition}] Could not re-read the term at {Index} after a failed WAL write; advertising term 0 at the regressed frontier: {Message}",
-                        manager.LocalEndpoint, partition.PartitionId, minLogIndex - 1, ex.Message);
+                        manager.LocalEndpoint, partition.PartitionId, lowestLost - 1, ex.Message);
                 }
             }
 
@@ -2068,6 +2121,55 @@ public sealed class RaftWriteAhead
             logger.LogError(
                 "[{Endpoint}/{Partition}] WAL write of range [{Min},{Max}] failed after the frontiers advanced optimistically; regressed commit frontier to {CommitIndex} and presence frontier to {PresentIndex} so this node stops advertising entries that are not on disk",
                 manager.LocalEndpoint, partition.PartitionId, minLogIndex, maxLogIndex, commitIndex - 1, presentIndex - 1);
+    }
+
+    /// <summary>
+    /// The ids of <paramref name="entries"/> that the disk holds although the write that carried them
+    /// failed: the stored row has the same term, or the id was compacted below the last checkpoint.
+    /// A read failure answers none, which lowers the frontier as if every entry were lost.
+    ///
+    /// <para>Reads the store and not a frontier field, because <c>durablePresentIndex</c> counts ids
+    /// and not terms: it cannot tell a commit marker from the replacement of another term's row. A
+    /// later write of the same partition can land before this read; what it stored is on disk too, so
+    /// the answer stays true.</para>
+    /// </summary>
+    private async ValueTask<HashSet<long>> FindEntriesHeldOnDiskAsync((long Id, long Term)[] entries)
+    {
+        try
+        {
+            return await manager.ReadScheduler.EnqueueTask(
+                partition.PartitionId,
+                (walAdapter, partition.PartitionId, entries),
+                static s =>
+                {
+                    HashSet<long> held = [];
+                    long lastCheckpoint = -1;
+
+                    foreach ((long id, long term) in s.entries)
+                    {
+                        long stored = s.walAdapter.GetTermAt(s.PartitionId, id);
+
+                        if (stored == -1)
+                        {
+                            if (lastCheckpoint < 0)
+                                lastCheckpoint = Math.Max(s.walAdapter.GetLastCheckpoint(s.PartitionId), 0);
+                            if (id < lastCheckpoint)
+                                held.Add(id);
+                        }
+                        else if (stored == term)
+                            held.Add(id);
+                    }
+
+                    return held;
+                }).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                "[{Endpoint}/{Partition}] Could not read the entries of a failed WAL write back; counting all of them as lost: {Message}",
+                manager.LocalEndpoint, partition.PartitionId, ex.Message);
+            return [];
+        }
     }
 
     /// <summary>

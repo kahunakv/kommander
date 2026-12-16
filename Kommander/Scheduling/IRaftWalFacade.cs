@@ -149,10 +149,13 @@ public interface IRaftWalFacade
     /// (e.g. a full disk): the enqueue paths advance the presence/commit frontiers when an
     /// operation is accepted, so a failed completion leaves them certifying entries that are not
     /// on disk — an election-freshness and backfill-suppression hazard. Called by the completion
-    /// router before any fence can discard the failed completion. Default no-op for facades that
-    /// do not track frontiers (test stubs).
+    /// router before any fence can discard the failed completion. <paramref name="failedEntries"/>
+    /// names the entries the write carried, so that presence drops only below one the disk really
+    /// lacks; without it the whole range counts as lost. Default no-op for facades that do not track
+    /// frontiers (test stubs).
     /// </summary>
-    ValueTask RegressFrontiersAfterFailedWriteAsync(long minLogIndex, long maxLogIndex, bool regressPresence, bool regressCommit)
+    ValueTask RegressFrontiersAfterFailedWriteAsync(
+        long minLogIndex, long maxLogIndex, bool regressPresence, bool regressCommit, (long Id, long Term)[]? failedEntries = null)
         => ValueTask.CompletedTask;
 
     /// <summary>

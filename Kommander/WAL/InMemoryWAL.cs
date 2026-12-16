@@ -1,5 +1,6 @@
 
 using Kommander.Data;
+using Kommander.Logging;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
 
@@ -199,17 +200,20 @@ public class InMemoryWAL : IWAL, IDisposable
                     maxLogIds[item.partitionId] = batchMaxId;
 
                 // max() so an out-of-order lower checkpoint never regresses the recorded id. Like the
-                // durable backends, the recorded id advances only when its whole prefix above the
-                // current floor is present — a checkpoint row landing over a replication gap must not
-                // certify entries this node never held (the floor drives restore seeding, the apply
-                // drains' compacted-below-floor skip, and compaction).
+                // durable backends, the recorded id advances only over a prefix whose every id is
+                // present and resolved — a checkpoint row that lands over a replication gap, or over a
+                // row whose commit this node never learned, must not certify it (the recorded id drives
+                // restore seeding, the apply drains' compacted-below-floor skip, and compaction).
                 if (batchMaxCheckpoint >= 0)
                 {
                     long currentFloor = lastCheckpoints.GetValueOrDefault(item.partitionId, -1);
                     if (batchMaxCheckpoint > currentFloor
-                        && allLogs.TryGetValue(item.partitionId, out SortedList<long, RaftLog>? checkLogs)
-                        && CheckpointPrefixPresent(checkLogs, currentFloor, batchMaxCheckpoint))
-                        lastCheckpoints[item.partitionId] = batchMaxCheckpoint;
+                        && allLogs.TryGetValue(item.partitionId, out SortedList<long, RaftLog>? checkLogs))
+                    {
+                        long certified = HighestCertifiedCheckpoint(item.partitionId, checkLogs, currentFloor, batchMaxCheckpoint);
+                        if (certified > currentFloor)
+                            lastCheckpoints[item.partitionId] = certified;
+                    }
                 }
             }
 
@@ -270,19 +274,120 @@ public class InMemoryWAL : IWAL, IDisposable
     }
 
     /// <summary>
-    /// True when every log id in <c>(floorExclusive, checkpointId]</c> exists for the partition — the
-    /// contiguity certificate a last-checkpoint advance requires. A floor of <c>-1</c> anchors at id 1.
-    /// Must be called under the write lock, after the batch's rows were inserted (so they count).
+    /// The highest checkpoint row in <c>(currentCheckpoint, newCheckpoint]</c> whose whole prefix is
+    /// present and resolved, or -1 when there is none. See <see cref="CheckpointPrefixScan"/> for the
+    /// rule. Must be called under the write lock, after the batch's rows were inserted (so they count).
     /// </summary>
-    private static bool CheckpointPrefixPresent(SortedList<long, RaftLog> partitionLogs, long floorExclusive, long checkpointId)
+    private long HighestCertifiedCheckpoint(
+        int partitionId, SortedList<long, RaftLog> partitionLogs, long currentCheckpoint, long newCheckpoint)
     {
-        for (long id = Math.Max(floorExclusive, 0) + 1; id <= checkpointId; id++)
+        CheckpointPrefixScan scan = new(currentCheckpoint, resolvedThrough.GetValueOrDefault(partitionId, -1));
+
+        IList<long> keys = partitionLogs.Keys;
+        IList<RaftLog> values = partitionLogs.Values;
+
+        for (int i = LowerBound(keys, scan.NextId); i < keys.Count && keys[i] <= newCheckpoint; i++)
         {
-            if (!partitionLogs.ContainsKey(id))
-                return false;
+            if (!scan.Visit(keys[i], values[i].Type))
+                break;
         }
 
-        return true;
+        if (scan.NextId <= newCheckpoint)
+            logger.LogWarnLastCheckpointWithheld(
+                partitionId, newCheckpoint, scan.NextId, scan.StopReason, Math.Max(scan.HighestCertified, currentCheckpoint));
+
+        return scan.HighestCertified;
+    }
+
+    /// <summary>
+    /// Ids the Raft layer certified as committed whatever their stored type says, per partition. See
+    /// <see cref="CertifyResolvedThrough"/>. Guarded by <see cref="rwLock"/>.
+    /// </summary>
+    private readonly Dictionary<int, long> resolvedThrough = new();
+
+    /// <inheritdoc/>
+    public void CertifyResolvedThrough(int partitionId, long logIndex)
+    {
+        rwLock.EnterWriteLock();
+        try
+        {
+            resolvedThrough[partitionId] = Math.Max(resolvedThrough.GetValueOrDefault(partitionId, -1), logIndex);
+        }
+        finally
+        {
+            rwLock.ExitWriteLock();
+        }
+    }
+
+    /// <summary>
+    /// Lowers the certified prefix to a truncation cut: a row written later at a truncated id is a new
+    /// row. Must run under the write lock.
+    /// </summary>
+    private void ClampResolvedThrough(int partitionId, long afterLogId)
+    {
+        if (resolvedThrough.TryGetValue(partitionId, out long certified) && certified > afterLogId)
+            resolvedThrough[partitionId] = afterLogId;
+    }
+
+    /// <inheritdoc/>
+    public long RepairLastCheckpoint(int partitionId, long certifiedThrough)
+    {
+        rwLock.EnterWriteLock();
+        try
+        {
+            long lastCheckpoint = lastCheckpoints.GetValueOrDefault(partitionId, -1);
+            if (lastCheckpoint <= 0 || !allLogs.TryGetValue(partitionId, out SortedList<long, RaftLog>? partitionLogs))
+                return lastCheckpoint;
+
+            IList<long> keys = partitionLogs.Keys;
+            IList<RaftLog> values = partitionLogs.Values;
+
+            long firstUnresolved = -1;
+            long checkpointBelow = -1;
+
+            // Downwards from the last checkpoint: the walk ends at an installed snapshot boundary, which
+            // covers everything below it, or at the ids the application already holds.
+            for (int i = LowerBound(keys, lastCheckpoint + 1) - 1; i >= 0; i--)
+            {
+                RaftLog row = values[i];
+
+                if (CheckpointPrefixScan.IsInstalledBoundary(row.Type, row.Time.L, row.Time.C))
+                {
+                    if (checkpointBelow < 0)
+                        checkpointBelow = keys[i];
+                    break;
+                }
+
+                if (CheckpointPrefixScan.IsUnresolved(row.Type) && keys[i] > certifiedThrough)
+                {
+                    firstUnresolved = keys[i];
+                    checkpointBelow = -1;
+                }
+                else if (row.Type == RaftLogType.CommittedCheckpoint && checkpointBelow < 0)
+                    checkpointBelow = keys[i];
+            }
+
+            if (firstUnresolved < 0)
+                return lastCheckpoint;
+
+            // No checkpoint row is left below it: the compacted prefix is then all that is certified.
+            long repaired = checkpointBelow >= 0 ? checkpointBelow : keys[0] - 1;
+            if (repaired <= 0)
+                repaired = -1;
+
+            if (repaired > 0)
+                lastCheckpoints[partitionId] = repaired;
+            else
+                lastCheckpoints.Remove(partitionId);
+
+            logger.LogWarnLastCheckpointRepaired(partitionId, lastCheckpoint, firstUnresolved, repaired);
+
+            return repaired;
+        }
+        finally
+        {
+            rwLock.ExitWriteLock();
+        }
     }
 
     /// <summary>
@@ -404,6 +509,7 @@ public class InMemoryWAL : IWAL, IDisposable
             lastCheckpoints.Remove(partitionId);
             maxLogIds.Remove(partitionId);
             compactionFloors.Remove(partitionId);
+            resolvedThrough.Remove(partitionId);
             return RaftOperationStatus.Success;
         }
         finally
@@ -420,6 +526,8 @@ public class InMemoryWAL : IWAL, IDisposable
             // A row later written at a truncated id must never sit below the floor and read as compacted.
             if (compactionFloors.TryGetValue(partitionId, out long floor) && floor > afterLogId + 1)
                 compactionFloors[partitionId] = Math.Max(afterLogId + 1, 0);
+
+            ClampResolvedThrough(partitionId, afterLogId);
 
             if (!allLogs.TryGetValue(partitionId, out SortedList<long, RaftLog>? partitionLogs))
                 return RaftOperationStatus.Success;
@@ -518,6 +626,8 @@ public class InMemoryWAL : IWAL, IDisposable
         rwLock.EnterWriteLock();
         try
         {
+            ClampResolvedThrough(partitionId, afterLogId);
+
             if (!allLogs.TryGetValue(partitionId, out SortedList<long, RaftLog>? partitionLogs))
                 return (RaftOperationStatus.Success, 0);
 
@@ -586,6 +696,18 @@ public class InMemoryWAL : IWAL, IDisposable
                     partitionLogs.Remove(id);
 
                 suffixTruncated = toRemove.Count > 0;
+            }
+
+            if (suffixTruncated)
+                ClampResolvedThrough(partitionId, snapshotIndex);
+
+            // The snapshot replaces every row below the boundary that never resolved here, so drop
+            // them: an unresolved row under a last checkpoint then only ever means a checkpoint that
+            // was raised wrongly (see RepairLastCheckpoint).
+            for (int i = LowerBound(partitionLogs.Keys, snapshotIndex) - 1; i >= 0; i--)
+            {
+                if (CheckpointPrefixScan.IsUnresolved(partitionLogs.Values[i].Type))
+                    partitionLogs.RemoveAt(i);
             }
 
             partitionLogs[snapshotIndex] = new RaftLog
