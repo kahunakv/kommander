@@ -7,8 +7,8 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace Kommander.Tests.RaftSafety;
 
 /// <summary>
-/// The follower's Log Matching check for a backfill anchored on an entry the leader compacted
-/// (<c>FollowerAppendHandler</c>).
+/// The follower's Log Matching check for a backfill anchored on an entry that the leader, or the
+/// follower itself, compacted (<c>FollowerAppendHandler</c>).
 ///
 /// <para>A leader ships <c>prevLogTerm = -1</c> when the anchor entry is below its own compaction
 /// floor. The follower used to compare its real term with -1, call it divergence, and reject the
@@ -17,9 +17,15 @@ namespace Kommander.Tests.RaftSafety;
 /// own committed prefix, which Leader Completeness makes safe: the leader compacts committed entries
 /// only, and a committed entry at the same index is the same entry.</para>
 ///
-/// <para>The two rejection tests matter as much as the acceptance test. The rule is narrow on
-/// purpose: above the committed frontier, and for any term other than -1, the check is exactly what
-/// it was.</para>
+/// <para>The follower can also be the node that compacted the anchor. The leader then ships a real
+/// term, and the follower reads -1 for its own row. It took that for an append still in the write
+/// queue, refused the batch, and waited for a retry that could never succeed. The same argument
+/// makes that anchor a match.</para>
+///
+/// <para>The rejection tests matter as much as the acceptance tests. The rule is narrow on purpose:
+/// above the committed frontier, and for two real terms that differ, the check is exactly what it
+/// was. The third boundary, a commit frontier that covers a row this node never held, belongs to
+/// <c>TestHoleRepairCommittedFence</c>.</para>
 /// </summary>
 public sealed class TestLeaderCompactedAnchor
 {
@@ -33,6 +39,12 @@ public sealed class TestLeaderCompactedAnchor
         public long CommitIndexValue { get; set; }
         public long MaxLogValue { get; set; }
 
+        /// <summary>The contiguous presence frontier, or null to follow the commit frontier.</summary>
+        public long? PresentIndexValue { get; set; }
+
+        /// <summary>How many times the follower asked to delete its tail.</summary>
+        public int TruncateCalls { get; private set; }
+
         /// <summary>Every batch handed to the write path, in call order.</summary>
         public List<List<RaftLog>> Enqueued { get; } = [];
 
@@ -44,8 +56,13 @@ public sealed class TestLeaderCompactedAnchor
         public ValueTask<long> GetAnyTermAtAsync(long logIndex) => ValueTask.FromResult(LocalTermAtAnyIndex);
         public ValueTask<long> GetLastCheckpointAsync() => ValueTask.FromResult(-1L);
         public long GetCommitIndex() => CommitIndexValue;
-        public long GetPresentIndex() => CommitIndexValue;
-        public ValueTask<long> TruncateLogsAfterAsync(long afterLogId) => ValueTask.FromResult(MaxLogValue);
+        public long GetPresentIndex() => PresentIndexValue ?? CommitIndexValue;
+
+        public ValueTask<long> TruncateLogsAfterAsync(long afterLogId)
+        {
+            TruncateCalls++;
+            return ValueTask.FromResult(MaxLogValue);
+        }
 
         public WALWriteOperation EnqueuePropose(long term, List<RaftLog> logs, HLCTimestamp ts, bool autoCommit) => MakeNoOp();
         public WALWriteOperation EnqueueCommit(List<RaftLog> logs) => MakeNoOp();
@@ -145,6 +162,53 @@ public sealed class TestLeaderCompactedAnchor
             Batch(5, 7), prevLogIndex: 4, prevLogTerm: 2);
 
         Assert.True(AnyLogMismatch(host), "A real term mismatch was accepted.");
+        Assert.Empty(wal.Enqueued);
+    }
+
+    /// <summary>
+    /// The wedge of nightly DST run 49818436341: the follower committed through 4, holds rows 5 to 7
+    /// that it has not committed, and compacted row 4. The leader still holds row 4 and ships its
+    /// real term. The batch carries the commit markers this follower is missing, so refusing it
+    /// strands the follower at 4 for as long as the leader keeps that row.
+    /// </summary>
+    [Fact]
+    public async Task AnAnchorThisNodeCompacted_InsideTheCommittedPrefix_IsAccepted()
+    {
+        (RaftPartitionStateMachine sm, TestWalCompletionFences.StubHost host, AnchorStubWal wal) = Build();
+        wal.LocalTermAtAnyIndex = -1;
+        wal.CommitIndexValue = 4;
+        wal.PresentIndexValue = 7;
+        wal.MaxLogValue = 7;
+
+        await sm.AppendLogsAsync("leader-node", term: 3, host.HybridLogicalClock.SendOrLocalEvent(2),
+            Batch(5, 7), prevLogIndex: 4, prevLogTerm: 3);
+
+        Assert.False(AnyLogMismatch(host), "The follower rejected a batch anchored on a row it committed and compacted.");
+        Assert.Equal(0, wal.TruncateCalls);
+
+        List<RaftLog> accepted = Assert.Single(wal.Enqueued);
+        Assert.Equal([5L, 6L, 7L], accepted.Select(log => log.Id));
+    }
+
+    /// <summary>
+    /// The same absent row one entry above the committed frontier. Compaction cannot explain it and
+    /// nothing vouches for the term, so the stale-read guard must still refuse the batch, and must
+    /// still refuse it without deleting anything: the row can be an append that is in the queue.
+    /// </summary>
+    [Fact]
+    public async Task AnAbsentAnchorAboveTheCommittedFrontier_IsStillRejected()
+    {
+        (RaftPartitionStateMachine sm, TestWalCompletionFences.StubHost host, AnchorStubWal wal) = Build();
+        wal.LocalTermAtAnyIndex = -1;
+        wal.CommitIndexValue = 3;
+        wal.PresentIndexValue = 7;
+        wal.MaxLogValue = 7;
+
+        await sm.AppendLogsAsync("leader-node", term: 3, host.HybridLogicalClock.SendOrLocalEvent(2),
+            Batch(5, 7), prevLogIndex: 4, prevLogTerm: 3);
+
+        Assert.True(AnyLogMismatch(host), "An absent anchor above the committed frontier was accepted.");
+        Assert.Equal(0, wal.TruncateCalls);
         Assert.Empty(wal.Enqueued);
     }
 }

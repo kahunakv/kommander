@@ -1,0 +1,73 @@
+# Nightly random search, GA run 49818436341 (2026-12-16), seed 20260903, snapshot-rescue sweep.
+# The full plan, not the shrunk one: it failed 25 of 30 local replays before the fix, and the
+# shrunk plan's rate was not measured.
+#
+# A leader's write of entries 4 and 5 fails and it steps down, committed through 3. The next
+# leader ships 4 and 5 still Proposed, with the checkpoint at 6 above them. The log is then
+# contiguous on disk, so the checkpoint certifies the prefix, and compaction deletes entry 3: the
+# follower's own commit frontier. Every backfill is anchored on 3, the follower reads no term
+# there, and it refused the batch as a queued append on every heartbeat (idle-convergence). An
+# anchor that this node committed and held must be accepted without its term.
+seed=20260903
+partitionId=1
+actionCount=24
+stepsPerAction=6
+advanceMillisecondsPerStep=50
+maxImpairedNodes=1
+maxFaultAgeInActions=4
+recoveryStepBudget=900
+idleConvergenceStepBudget=300
+clientWeight=30
+idleWeight=14
+outageWeight=12
+networkFaultWeight=12
+storageFaultWeight=12
+lifecycleFaultWeight=12
+healWeight=14
+maintenanceWeight=10
+compactEveryOperations=8
+clientWeightDuringFault=2
+enableFaultEpisodes=True
+compactionLiveReplicaLagBudget=4
+transferFaultWeight=8
+lateBroadcastWeight=0
+enableQuiescence=False
+quiesceAfterMs=400
+quiescedOutageWeight=0
+blankRestartPercent=0
+transferLeadershipWeight=0
+readWeight=0
+cutLeaderReadWeight=0
+ringPartitionWeight=0
+nodeCount=3
+enableCheckQuorum=False
+startElectionTimeoutMs=default
+endElectionTimeoutMs=default
+walWriteLatencyMode=Logical
+slowDiskOnly=False
+crashDuringWritePercent=0
+
+000 HoldRetention localhost:8001
+001 AppendAtLeader localhost:8003
+002 ReleaseRetention localhost:8001
+003 LeaderOutage localhost:8003
+004 AppendAtLeader localhost:8001
+005 CrashNode localhost:8003
+006 AppendAtFollower localhost:8002
+007 AppendAtLeader localhost:8001
+008 RestartNode localhost:8003
+009 FailWrites localhost:8003 writes=2
+010 Idle
+011 AppendAcrossOutage localhost:8001
+012 Checkpoint localhost:8003
+013 AppendAtLeader localhost:8003
+014 HoldRetention localhost:8002
+015 Checkpoint localhost:8003
+016 SlowDisk localhost:8001 latencyMs=68
+017 Idle
+018 ReleaseRetention localhost:8002
+019 AppendAtFollower localhost:8003
+020 FastDisk localhost:8001
+021 CrashNode localhost:8002
+022 AppendAtLeader localhost:8001
+023 RestartNode localhost:8002

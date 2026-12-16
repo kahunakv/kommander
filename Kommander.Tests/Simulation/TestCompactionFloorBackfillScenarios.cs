@@ -6,13 +6,16 @@ using Microsoft.Extensions.Logging;
 namespace Kommander.Tests.Simulation;
 
 /// <summary>
-/// Backfill at the leader's compaction floor, against a real three-node cluster.
+/// Backfill at a compaction floor, the leader's or the follower's, against a real three-node cluster.
 ///
 /// <para><b>Why these exist.</b> The random search found a real defect here. A follower whose committed frontier is exactly one below the leader's first
 /// retained entry is not below the floor: the leader still holds every entry the follower needs, so
 /// ordinary backfill must repair it and no snapshot is involved. But the entry the batch is anchored
 /// on — the follower's frontier — is the one entry the leader compacted. The leader cannot read its
 /// term, and the batch carries a previous term of -1.</para>
+///
+/// <para>The follower can be the node that compacted that entry, and then it is the follower that
+/// cannot read the term. Each side of the pair has its own scenario here.</para>
 /// </summary>
 [Collection(ClusterIntegrationCollection.Name)]
 [Trait("Category", "DSTSmoke")]
@@ -290,7 +293,162 @@ public sealed class TestCompactionFloorBackfillScenarios
         await AppliedStateRule.CheckAsync(cluster, PartitionId, advanceMilliseconds: 50, cancellationToken);
     }
 
+    /// <summary>
+    /// A follower that compacted the entry at its own commit frontier is repaired by backfill, with
+    /// no client write, while the leader still holds that entry.
+    ///
+    /// <para><b>The defect this pins.</b> Nightly DST run 49818436341, seed 20260903. The follower
+    /// could not read the term of the anchor, took the absent row for an append still in its write
+    /// queue, and refused the batch. The row was compacted, so no retry could succeed, and the leader
+    /// sent the same batch on every heartbeat, forever. The refusal logs at Debug only, so a
+    /// production log shows nothing.</para>
+    ///
+    /// <para><b>How a follower compacts past its commit frontier.</b> A checkpoint row certifies the
+    /// prefix below it when that prefix is contiguous on disk. That says nothing about which rows are
+    /// committed here. The follower loses the commit marker of entry N + 1, so its frontier stays at N
+    /// and the row stays Proposed; the checkpoint at N + 2 then lands over a contiguous prefix, and
+    /// the next compaction pass deletes N.</para>
+    ///
+    /// <para><b>Why backfill is off while the state is built.</b> The leader repairs the lost marker
+    /// on its next heartbeat, and that heartbeat races the compaction pass. The switch is read live,
+    /// so the state is held, asserted, and only then handed to the repair under test.</para>
+    /// </summary>
+    [Fact]
+    public async Task AFollowerThatCompactedItsOwnFrontier_IsRepairedByBackfill()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+
+        await using SimulationCluster cluster = await SimulationCluster.StartAsync(
+            new SimulationClusterOptions
+            {
+                NodeCount = 3,
+                PartitionCount = 1,
+                Seed = 20260903,
+
+                ConfigureNode = configuration =>
+                {
+                    // A pass after every append, so the follower compacts as soon as the checkpoint lands.
+                    configuration.CompactEveryOperations = 1;
+
+                    // The leader's retention floor protects the anchor or not by timing: it is one
+                    // above the follower's position, and one lower after the leader backtracks for the
+                    // gap the follower reports. A budget of one entry below the checkpoint, which is at
+                    // anchor + 2, compacts the anchor in both cases.
+                    configuration.CompactionLiveReplicaLagBudget = 1;
+                    configuration.CompactionLiveReplicaLagWindow = TimeSpan.Zero;
+                },
+            },
+            logger,
+            cancellationToken);
+
+        ClusterInvariantRunner invariants = new();
+
+        SimulationNode leader = await ElectAsync(cluster, cancellationToken);
+        SimulationNode follower = cluster.Nodes.First(node => node != leader);
+
+        // Held at the start, so no pass on the leader can take the anchor before it is known.
+        leader.SimulatedWal!.SetRetentionHold(PartitionId, 1);
+
+        await ProposeAsync(leader, count: 2, cancellationToken);
+        await CheckpointAsync(cluster, leader, cancellationToken);
+        await ConvergeAsync(cluster, invariants, await CommitIndexAsync(leader, cancellationToken), cancellationToken);
+
+        SetBackfill(cluster, enabled: false);
+
+        follower.SimulatedWal!.FailNextUnsyncedWrites(1, PartitionId);
+
+        // One entry at a time, and the checkpoint only after the marker is lost. A marker that shares
+        // its group commit with the next entry is written with that entry's fsync, so it is not an
+        // unsynced write and the fault does not take it. Such a round commits normally, and the next
+        // one tries again.
+        for (int round = 0; round < 12 && follower.SimulatedWal.HasWriteFault; round++)
+        {
+            await ProposeAsync(leader, count: 1, cancellationToken);
+
+            long written = await CommitIndexAsync(leader, cancellationToken);
+
+            await cluster.RunUntilAsync(
+                async () => !follower.SimulatedWal.HasWriteFault
+                            || await CommitIndexAsync(follower, cancellationToken) >= written,
+                stepCount: 20,
+                advanceMilliseconds: 50,
+                cancellationToken);
+        }
+
+        Assert.False(follower.SimulatedWal.HasWriteFault, "The follower never lost a commit marker.");
+
+        // The entry below the one whose marker was lost: the follower's frontier from here on.
+        long anchor = await CommitIndexAsync(leader, cancellationToken) - 1;
+
+        // From here the leader keeps the anchor and nothing below it. If it compacted the anchor as
+        // well, it would ship a previous term of -1, which is the first scenario and not this one. If
+        // it kept entry 1, it could backtrack that far and send its whole log with no anchor at all,
+        // which repairs the follower by luck and hides the defect (about one run in twenty did).
+        leader.SimulatedWal.SetRetentionHold(PartitionId, anchor);
+
+        await CheckpointAsync(cluster, leader, cancellationToken);
+
+        // A loop, because one append is not always one pass: an append that completes while a pass
+        // runs starts no other pass. Each write lands on the follower above its frontier and asks
+        // for a pass again, and with backfill off nothing can move the frontier in between.
+        for (int round = 0; round < 12 && !BothCompacted(); round++)
+        {
+            await ProposeAsync(leader, count: 1, cancellationToken);
+
+            await cluster.RunUntilAsync(
+                () => Task.FromResult(BothCompacted()),
+                stepCount: 10,
+                advanceMilliseconds: 50,
+                cancellationToken);
+        }
+
+        // The precondition, asserted rather than assumed. The follower is behind and holds nothing at
+        // its frontier, and the leader does hold it, so the batch carries a real previous term.
+        long target = await CommitIndexAsync(leader, cancellationToken);
+
+        Assert.True(target > anchor, $"The leader committed nothing above {anchor}.");
+        Assert.Equal(anchor, await CommitIndexAsync(follower, cancellationToken));
+        Assert.True(
+            FirstRetained(follower) > anchor,
+            $"The follower never compacted its frontier {anchor}; its log starts at {FirstRetained(follower)}.");
+        Assert.Equal(anchor, FirstRetained(leader));
+
+        SetBackfill(cluster, enabled: true);
+
+        bool converged = await cluster.RunUntilAsync(
+            async () =>
+            {
+                await invariants.CheckAsync(cluster, PartitionId, cancellationToken);
+
+                return await CommitIndexAsync(follower, cancellationToken) >= target;
+            },
+            stepCount: 300,
+            advanceMilliseconds: 50,
+            cancellationToken);
+
+        Assert.True(
+            converged,
+            $"The follower that compacted its own frontier was never repaired. It is at " +
+            $"{await CommitIndexAsync(follower, cancellationToken)} against the leader's {target}; " +
+            $"its log starts at {FirstRetained(follower)} and the leader's at {FirstRetained(leader)}.");
+
+        // Repaired by backfill: the leader held every entry the follower needed.
+        Assert.Equal(0, leader.StateTransfer.ExportsServed);
+
+        await invariants.CheckConvergedAsync(cluster, PartitionId, cancellationToken);
+        await AppliedStateRule.CheckAsync(cluster, PartitionId, advanceMilliseconds: 50, cancellationToken);
+
+        bool BothCompacted() => FirstRetained(follower) > anchor && FirstRetained(leader) >= anchor;
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────
+
+    /// <summary>Turns every backfill trigger on or off on all nodes. The library reads it live.</summary>
+    private static void SetBackfill(SimulationCluster cluster, bool enabled)
+    {
+        foreach (SimulationNode node in cluster.Nodes)
+            node.Manager.Configuration.BackfillEnabled = enabled;
+    }
 
     private static long FirstRetained(SimulationNode node) =>
         node.SimulatedWal?.Snapshot().Partition(PartitionId)?.FirstLogId ?? -1;

@@ -184,6 +184,10 @@ A follower checks an **anchored** append before it changes its log.
   **truncated and replaced**.
 - **Mismatch → reject.** The follower replies `LogMismatch` and the leader backtracks to the last index
   they agree on.
+- **Compacted anchor → match, inside the committed prefix only.** Each node compacts on its own cadence, so
+  one of the two can lack the anchor entry and have no term to compare. A follower that already committed
+  the anchor accepts the batch, because a committed entry is the same entry on both nodes. Above the
+  follower's commit frontier, a missing term proves nothing and the batch is rejected.
 
 ---
 

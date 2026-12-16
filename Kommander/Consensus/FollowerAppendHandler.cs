@@ -34,6 +34,14 @@ namespace Kommander.Consensus;
 /// no snapshot, and re-shipped the same batch on every heartbeat. Above the committed
 /// frontier a <c>-1</c> anchor proves nothing and is still rejected.</para>
 ///
+/// <para><b>An anchor this node compacted matches for the same reason.</b> The two nodes compact on
+/// their own cadence, so the follower can delete the anchor row while the leader still holds it: a
+/// checkpoint row certifies a prefix that is contiguous on disk before this node commits it, and
+/// compaction then runs past the commit frontier row. The local term reads <c>-1</c>, and the
+/// stale-read guard took that for a queued append and refused the batch on every heartbeat, forever
+/// (nightly DST run 49818436341). An anchor that both the commit frontier and the contiguous presence
+/// frontier cover is accepted without its term; an anchor that only one of them covers is not.</para>
+///
 /// <para><b>A heartbeat ack re-raises the hole report until the hole is repaired.</b> The
 /// entry-carrying paths report a hole only at the moment a batch lands over it, and that edge
 /// signal dies with the leadership that heard it. The heartbeat branch therefore sends a second,
@@ -392,7 +400,22 @@ internal sealed class FollowerAppendHandler
                 && localTermAtPrev >= 0
                 && prevLogIndex <= wal.GetCommitIndex();
 
-            if (localTermAtPrev != prevLogTerm && !anchorCompactedOnLeader)
+            // Anchor compacted HERE, the mirror of the case above: the leader still holds the entry
+            // and ships its real term, and this node has no row to compare it with. The same argument
+            // makes it a match. This node committed prevLogIndex, so by Leader Completeness the
+            // leader's entry at that index is the entry this node held. The term is not evidence that
+            // is missing; it is evidence that is not needed.
+            //
+            // BOTH frontiers must cover the anchor. The commit frontier proves the prefix agrees. The
+            // presence frontier proves this node held the row, so the absent row is a compacted one
+            // (or one whose append is still queued, and this batch is queued behind it). A commit
+            // frontier that covers a row the presence frontier does not is the broken state the
+            // committed-frontier fence below exists to report, and it must still reach that fence.
+            bool anchorCompactedHere = localTermAtPrev < 0
+                && prevLogIndex <= wal.GetCommitIndex()
+                && prevLogIndex <= wal.GetPresentIndex();
+
+            if (localTermAtPrev != prevLogTerm && !anchorCompactedOnLeader && !anchorCompactedHere)
             {
                 if (localTermAtPrev < 0)
                 {
@@ -404,6 +427,8 @@ internal sealed class FollowerAppendHandler
                     // "behind" instead and let the leader retry against the durable log. Unreachable
                     // under strict per-partition write FIFO (the prevLogIndex > localMaxLog pre-check
                     // fires first) — kept as defense in depth because the truncate is irreversible.
+                    // Only an anchor ABOVE the commit frontier gets here: below it, an absent row is a
+                    // compacted one, no retry brings it back, and anchorCompactedHere accepted it.
                     long presentIndexAtAnchor = wal.GetPresentIndex();
                     if (presentIndexAtAnchor >= prevLogIndex)
                     {
