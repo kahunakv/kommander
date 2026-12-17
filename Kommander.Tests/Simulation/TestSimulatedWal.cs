@@ -324,6 +324,37 @@ public sealed class TestSimulatedWal
         Assert.Equal(0, wal.Counters.MetadataKeysLostOnCrash);
     }
 
+    /// <summary>
+    /// A reclaim removes the HLC floor for good. The store keeps its own copy of the metadata for the
+    /// crash image, and a floor that stayed there came back at the next crash, without the rows.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Reclaim_RemovesTheHlcFloor_ACrashDoesNotBringItBack(bool floorIsDurable)
+    {
+        using SimulatedWAL wal = NewWal(out _);
+        IWAL store = wal;
+
+        store.PersistHlcFloor(PartitionId, 5_000);
+        store.PersistHlcFloor(PartitionId + 1, 6_000);
+        wal.Write([(PartitionId, [Entry(1, term: 1, RaftLogType.Committed)])]);
+
+        // A second floor write that no fsync carried: the crash image then holds the first floor as its
+        // prior value, which must not come back either.
+        if (!floorIsDurable)
+            store.PersistHlcFloor(PartitionId, 15_000);
+
+        Assert.Equal(RaftOperationStatus.Success, wal.DeletePartitionWAL(PartitionId));
+        Assert.Equal(0, store.GetHlcFloor(PartitionId));
+
+        wal.Crash();
+
+        Assert.Equal(0, store.GetHlcFloor(PartitionId));
+        Assert.Equal(6_000, store.GetHlcFloor(PartitionId + 1));
+        Assert.Equal(0, wal.Counters.MetadataKeysLostOnCrash);
+    }
+
     // ── Snapshots for the invariant checks ────────────────────────────────
 
     /// <summary>A missing id inside the retained range is reported as a hole.</summary>

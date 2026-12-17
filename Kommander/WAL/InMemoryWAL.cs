@@ -510,6 +510,9 @@ public class InMemoryWAL : IWAL, IDisposable
             maxLogIds.Remove(partitionId);
             compactionFloors.Remove(partitionId);
             resolvedThrough.Remove(partitionId);
+            // An empty log makes the restore merge the padded HLC floor, so the floor must not outlive
+            // the entries (see IWAL.DeletePartitionWAL).
+            allConfigs.Remove(IWAL.HlcFloorKey(partitionId));
             return RaftOperationStatus.Success;
         }
         finally

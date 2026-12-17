@@ -250,7 +250,9 @@ public sealed class RaftWriteAhead
     /// <b>Fallback.</b> <c>R &lt; o</c> means the observation that wrote <c>F</c> is not in the read: an
     /// empty log, a log that holds only a snapshot boundary row (written with a zero timestamp), or a
     /// tail that was truncated or lost. Then <c>F</c> is the only bound that covers what the node held,
-    /// so it is merged as before, at the cost of the 10 s jump, with a warning and a metric. The cache
+    /// so it is merged as before, at the cost of the 10 s jump, with a warning and a metric. A log that
+    /// the node emptied on purpose does not come here: <see cref="IWAL.DeletePartitionWAL"/> removes
+    /// <c>F</c> with the entries, so a partition the node hosts again restores without a bound. The cache
     /// keeps <c>F</c> either way, so the write path writes no new bound until an observation reaches it.
     /// </para>
     /// </summary>

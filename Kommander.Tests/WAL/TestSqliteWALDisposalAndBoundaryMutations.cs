@@ -167,6 +167,51 @@ public sealed class TestSqliteWALDisposalAndBoundaryMutations
     }
 
     /// <summary>
+    /// The HLC floor lives in the metadata database, so the wipe cannot delete it in the transaction of
+    /// the rows. A floor delete that fails must stop the wipe before the rows go: a floor without rows
+    /// moves the node clock ahead when the node hosts the partition again, and rows without a floor do not.
+    /// </summary>
+    [Fact]
+    public void DeletePartitionWAL_HlcFloorDeleteFailure_KeepsTheRows()
+    {
+        string path = CreateTempWalPath();
+
+        try
+        {
+            using SqliteWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: false, shardCount: 1);
+            IWAL store = wal;
+            Assert.Equal(RaftOperationStatus.Success, wal.Write([(3, [Row(1), Row(2)])]));
+            Assert.True(store.PersistHlcFloor(3, 5_000));
+
+            using (SqliteConnection injector = new($"Data Source={path}/raft_metadata_wal.db;Pooling=False"))
+            {
+                injector.Open();
+                using SqliteCommand createTrigger = new(
+                    "CREATE TRIGGER block_metadata_deletes BEFORE DELETE ON metadata " +
+                    "BEGIN SELECT RAISE(ABORT, 'wal-test injected delete failure'); END",
+                    injector);
+                createTrigger.ExecuteNonQuery();
+
+                Assert.Equal(RaftOperationStatus.Errored, wal.DeletePartitionWAL(3));
+
+                using SqliteCommand dropTrigger = new("DROP TRIGGER block_metadata_deletes", injector);
+                dropTrigger.ExecuteNonQuery();
+            }
+
+            Assert.Equal([1L, 2L], wal.ReadLogs(3).Select(l => l.Id));
+            Assert.Equal(5_000, store.GetHlcFloor(3));
+
+            Assert.Equal(RaftOperationStatus.Success, wal.DeletePartitionWAL(3));
+            Assert.Empty(wal.ReadLogs(3));
+            Assert.Equal(0, store.GetHlcFloor(3));
+        }
+        finally
+        {
+            DeleteTempWalPath(path);
+        }
+    }
+
+    /// <summary>
     /// A truncation whose cut sits between two recorded checkpoints recomputes the persisted
     /// floor from the surviving rows: the checkpoint above the cut is gone with its row, so the
     /// floor must fall back to the highest surviving checkpoint below the cut.

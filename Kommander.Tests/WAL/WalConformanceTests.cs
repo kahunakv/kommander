@@ -1701,6 +1701,55 @@ public abstract class WalConformanceTests
         finally { cleanup(); }
     }
 
+    /// <summary>
+    /// A reclaim removes the persisted HLC floor with the rows. The floor runs 10 s ahead of the newest
+    /// entry, and an empty log makes the restore merge it into the node clock. So a floor that outlives
+    /// the rows moves the clock ahead when the node hosts the partition again. The hard state stays: a
+    /// node that hosts the partition again must not vote a second time in a term.
+    /// </summary>
+    [Fact]
+    public void DeletePartitionWAL_RemovesTheHlcFloor_KeepsHardStateAndOtherFloors()
+    {
+        using IWAL wal = CreateWal(out Action cleanup);
+        try
+        {
+            wal.Write([(1, [Log(id: 1)])]);
+            Assert.True(wal.PersistHlcFloor(1, 5_000));
+            Assert.True(wal.PersistHlcFloor(11, 6_000)); // the key of partition 1 is a prefix of this key
+            Assert.True(wal.PersistHardState(1, currentTerm: 4, votedFor: "node2"));
+
+            Assert.Equal(RaftOperationStatus.Success, wal.DeletePartitionWAL(1));
+
+            Assert.Equal(0, wal.GetHlcFloor(1));
+            Assert.Equal(6_000, wal.GetHlcFloor(11));
+            Assert.True(wal.TryGetHardState(1, out long term, out string? votedFor));
+            Assert.Equal(4, term);
+            Assert.Equal("node2", votedFor);
+
+            // The next occupant of the id writes its own floor.
+            Assert.True(wal.PersistHlcFloor(1, 7_000));
+            Assert.Equal(7_000, wal.GetHlcFloor(1));
+        }
+        finally { cleanup(); }
+    }
+
+    /// <summary>
+    /// A partition can hold a floor and no row: the row write failed, or a truncation removed the rows.
+    /// The reclaim must remove the floor in that state too.
+    /// </summary>
+    [Fact]
+    public void DeletePartitionWAL_WithoutRows_RemovesTheHlcFloor()
+    {
+        using IWAL wal = CreateWal(out Action cleanup);
+        try
+        {
+            Assert.True(wal.PersistHlcFloor(9, 5_000));
+            Assert.Equal(RaftOperationStatus.Success, wal.DeletePartitionWAL(9));
+            Assert.Equal(0, wal.GetHlcFloor(9));
+        }
+        finally { cleanup(); }
+    }
+
     // ──────────────────────── TruncateLogsAfter ──────────────────────────────────
 
     /// <summary>

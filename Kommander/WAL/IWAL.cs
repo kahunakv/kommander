@@ -378,14 +378,20 @@ public interface IWAL : IDisposable
     /// write is covered by the entries themselves.</para>
     /// </summary>
     public bool PersistHlcFloor(int partitionId, long floorL) =>
-        SetMetaData($"raft_hlcfloor_p{partitionId}", floorL.ToString());
+        SetMetaData(HlcFloorKey(partitionId), floorL.ToString());
 
     /// <summary>
     /// Reads the persisted HLC high-water mark for <paramref name="partitionId"/>, or 0 when none
     /// has been written yet (fresh node, or a legacy WAL predating the floor).
     /// </summary>
     public long GetHlcFloor(int partitionId) =>
-        long.TryParse(GetMetaData($"raft_hlcfloor_p{partitionId}"), out long floorL) && floorL > 0 ? floorL : 0;
+        long.TryParse(GetMetaData(HlcFloorKey(partitionId)), out long floorL) && floorL > 0 ? floorL : 0;
+
+    /// <summary>
+    /// Metadata key of the persisted HLC floor (<see cref="PersistHlcFloor"/>). Shared with the backends
+    /// because <see cref="DeletePartitionWAL"/> must remove exactly the key the floor is stored under.
+    /// </summary>
+    internal static string HlcFloorKey(int partitionId) => $"raft_hlcfloor_p{partitionId}";
 
     /// <param name="compactNumberEntries">Maximum entries removed per internal delete batch.</param>
     /// <param name="maxTotalEntries">
@@ -407,6 +413,18 @@ public interface IWAL : IDisposable
     /// Safe to call multiple times (idempotent): calling on an already-deleted
     /// or non-existent partition returns <see cref="RaftOperationStatus.Success"/>.
     /// Must not touch any other partition's data.
+    /// <para><b>The HLC floor goes with the entries.</b> The implementation must also remove the
+    /// partition's persisted HLC floor (metadata key <c>raft_hlcfloor_p{partitionId}</c>, see
+    /// <see cref="PersistHlcFloor"/>). The floor runs up to 10 s ahead of the newest entry, and a restore
+    /// merges it into the node clock when the log does not hold the entry that wrote it. That covers a log
+    /// that <em>lost</em> entries. After a reclaim the log is empty on purpose, so a floor left behind
+    /// covers nothing: when the node hosts the partition again, it only moves the node clock, and through
+    /// Raft messages every node's clock, ahead of real time, and HLC-measured application leases end
+    /// early. No bound is lost: the node clock already covers everything this process observed, the
+    /// partitions the node still holds restore their own bounds, and a replica that is added again merges
+    /// the sender's clock before it writes an entry or installs a snapshot.</para>
+    /// <para><b>The hard state stays.</b> The term and vote (<see cref="PersistHardState"/>) must survive:
+    /// a node that hosts the partition again and forgot its vote could vote twice in one term.</para>
     /// </summary>
     RaftOperationStatus DeletePartitionWAL(int partitionId);
 

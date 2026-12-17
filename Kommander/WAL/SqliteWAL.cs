@@ -866,12 +866,23 @@ public class SqliteWAL : IWAL, IDisposable
     /// <para>The shard connection is <b>not</b> closed after the delete because it is
     /// shared by other partitions on the same shard. The row-level <c>WHERE partitionId</c>
     /// delete ensures sibling partitions are unaffected.</para>
+    ///
+    /// <para><b>The HLC floor is deleted first.</b> It lives in the metadata database, so it cannot share
+    /// the transaction of the rows. A crash or a failure between the two deletes then leaves rows without
+    /// a floor, which a restore handles: it merges the newest row's own timestamp. The other order would
+    /// leave a floor without rows, which is the state that moves the node clock ahead
+    /// (see <see cref="IWAL.DeletePartitionWAL"/>). A failed floor delete stops the reclaim for the same
+    /// reason.</para>
     /// </summary>
     public RaftOperationStatus DeletePartitionWAL(int partitionId)
     {
         int shardId = ShardOf(partitionId);
 
         if (disposed)
+            return RaftOperationStatus.Errored;
+
+        // Before the missing-shard fast path: a floor can exist for a partition whose shard file does not.
+        if (!DeleteMetaData(IWAL.HlcFloorKey(partitionId)))
             return RaftOperationStatus.Errored;
 
         // Fast path: shard file does not exist and no connection is open — nothing to do.
@@ -1357,6 +1368,33 @@ public class SqliteWAL : IWAL, IDisposable
             catch (Exception ex)
             {
                 logger.LogError("Error during SetMetaData({Key}): {Message}", key, ex.Message);
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Deletes a metadata key. Returns <see langword="true"/> when the key is absent afterwards (it did
+    /// not have to exist), and <see langword="false"/> once the WAL is disposed or when the storage
+    /// refuses the delete: a failure is a status here, as in <see cref="SetMetaData"/>.
+    /// </summary>
+    private bool DeleteMetaData(string key)
+    {
+        lock (_metaDataLock)
+        {
+            if (disposed)
+                return false;
+
+            try
+            {
+                using SqliteCommand command = new("DELETE FROM metadata WHERE key = @key", TryOpenMetaDataDatabase());
+                command.Parameters.AddWithValue("@key", key);
+                command.ExecuteNonQuery();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                logger.LogError("Error during DeleteMetaData({Key}): {Message}", key, ex.Message);
                 return false;
             }
         }

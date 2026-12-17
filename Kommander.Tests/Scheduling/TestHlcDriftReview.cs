@@ -312,19 +312,42 @@ public class TestHlcDriftReview
         Assert.True(ticket.L >= floorL, $"New proposal {ticket} predates the persisted HLC floor {floorL}");
     }
 
+    /// <summary>
+    /// A partition that the node hosts again after a reclaim: the log is empty because the node dropped
+    /// the entries on purpose, so no bound is left to cover and the clock must stay at real time. The
+    /// reclaim used to leave the floor, and the empty log then sent the restore to the fallback, which
+    /// moved the clock 10 s ahead and ended HLC-measured leases early (Kahuna DST seed 2029).
+    /// </summary>
+    [Theory]
+    [InlineData("memory")]
+    [InlineData("sqlite")]
+    [InlineData("rocksdb")]
+    public async Task Restore_AfterReclaim_KeepsTheClockAtRealTime(string backend)
+    {
+        CapturingHost host = new() { Nodes = [] };
+        long t = host.Physical;
+
+        HLCTimestamp ticket = await RestoreAndProposeAsync(backend, host,
+            [Entry(1, new HLCTimestamp(1, t, 3))], persistedFloorL: t + FloorSlackMs, durablyApplied: -1, reclaim: true);
+
+        Assert.Equal(t, ticket.L);
+    }
+
     private static RaftLog Entry(long id, HLCTimestamp time) => new()
     {
         Id = id, Term = 1, Type = RaftLogType.Committed, Time = time, LogType = "review", LogData = [1]
     };
 
     /// <summary>
-    /// Writes <paramref name="entries"/> and the HLC floor, reopens the durable backends, restores one
+    /// Writes <paramref name="entries"/> and the HLC floor, reclaims the partition when
+    /// <paramref name="reclaim"/> is set, reopens the durable backends, restores one
     /// partition through the production restore path (an application floor of
     /// <paramref name="durablyApplied"/> narrows the read; -1 configures no provider), makes it leader
     /// and returns the timestamp of a new proposal.
     /// </summary>
     private static async Task<HLCTimestamp> RestoreAndProposeAsync(
-        string backend, CapturingHost host, List<RaftLog> entries, long persistedFloorL, long durablyApplied)
+        string backend, CapturingHost host, List<RaftLog> entries, long persistedFloorL, long durablyApplied,
+        bool reclaim = false)
     {
         string path = Path.Combine(Path.GetTempPath(), "kommander-hlc-restore-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(path);
@@ -340,6 +363,8 @@ public class TestHlcDriftReview
             Assert.Equal(RaftOperationStatus.Success, wal.Write([(1, entries)]));
             if (persistedFloorL > 0)
                 Assert.True(wal.PersistHlcFloor(1, persistedFloorL));
+            if (reclaim)
+                Assert.Equal(RaftOperationStatus.Success, wal.DeletePartitionWAL(1));
             if (backend != "memory")
             {
                 wal.Dispose();

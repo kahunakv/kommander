@@ -270,6 +270,13 @@ On success the coordinator takes these steps.
 
 All three are idempotent and return `Success` for a partition that is already reclaimed.
 
+A reclaim also removes the partition's persisted HLC floor (metadata key `raft_hlcfloor_p{id}`). That
+floor runs up to 10 s ahead of the newest entry, and a restore of an empty log merges it into the node
+clock. A floor that stayed behind would move the clock ahead of real time when the node hosts the
+partition again. `SqliteWAL` deletes the floor before the rows, because the two are in different
+database files. The Raft hard state (term and vote) stays, so the node cannot vote twice in one term.
+A custom adapter must do the same.
+
 ---
 
 ## 8. Splitting a Partition (Two-Phase Protocol)

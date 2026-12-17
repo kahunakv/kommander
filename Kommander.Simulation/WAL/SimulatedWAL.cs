@@ -1008,6 +1008,16 @@ public sealed class SimulatedWAL : IWAL
                     if (pending.PartitionId == partitionId)
                         pending.LogIds.Clear();
                 }
+
+                // The reclaim also removes metadata (the HLC floor). The crash image is built from the
+                // mirror and the prior values, so a key left there would come back at the next crash.
+                // The inner store decides which keys went: this store does not know their names.
+                foreach (string key in metadataMirror.Keys.Where(key => inner.GetMetaData(key) is null).ToList())
+                {
+                    metadataMirror.Remove(key);
+                    priorMetadata.Remove(key);
+                    ridingMetadata.Remove(key);
+                }
             }
 
             return status;

@@ -4489,13 +4489,16 @@ public class RocksDbWAL : IWAL, IDisposable
             lock (CommitFrontierLock(partitionId))
             {
                 // The acknowledged-presence watermark goes too: the partition is wiped on purpose, and a
-                // stale watermark would make the next occupant of the id restore as a loss. One batch
-                // whether or not rows were staged: the metadata deletes are the same four either way.
+                // stale watermark would make the next occupant of the id restore as a loss. The HLC floor
+                // goes for the same reason: over an empty log the restore merges it, and the node clock
+                // jumps up to 10 s ahead (see IWAL.DeletePartitionWAL). One batch whether or not rows were
+                // staged: the metadata deletes are the same either way.
                 writeBatch.Delete(LastCheckpointKey(partitionId), cf: metadataColumnFamily);
                 writeBatch.Delete(CommitFrontierKey(partitionId), cf: metadataColumnFamily);
                 writeBatch.Delete(CompactionFloorKey(partitionId), cf: metadataColumnFamily);
                 writeBatch.Delete(AckedPresenceKey(partitionId), cf: metadataColumnFamily);
                 writeBatch.Delete(Encoding.UTF8.GetBytes(ReconciledKey(partitionId)), cf: metadataColumnFamily);
+                writeBatch.Delete(Encoding.UTF8.GetBytes(IWAL.HlcFloorKey(partitionId)), cf: metadataColumnFamily);
                 WriteAttested(writeBatch, writeOptions);
 
                 compactionFloorCache.TryRemove(partitionId, out _);

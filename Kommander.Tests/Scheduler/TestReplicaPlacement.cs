@@ -221,6 +221,53 @@ public sealed class TestReplicaPlacement
         }
     }
 
+    /// <summary>
+    /// The node leaves a partition (the reclaim drops its WAL) and gets it back as a learner before the
+    /// padded HLC floor is in the past. The log is empty on purpose, so the restore must not take the
+    /// HLC floor fallback: the node clock is shared by every partition, and a clock 10 s ahead ends
+    /// HLC-measured leases early on every node that gets a message from this one (Kahuna DST seed 2029).
+    /// </summary>
+    [Fact]
+    public async Task StartUserPartitions_HostedAgainAfterReclaim_KeepsTheNodeClockAtRealTime()
+    {
+        CapturingLogger logger = new();
+        RaftManager manager = Build(logger: logger);
+        using (manager)
+        {
+            ((FairReadScheduler)manager.ReadScheduler).Start();
+            ((FairWalScheduler)manager.WalScheduler).Start();
+
+            manager.SystemCoordinator.Send(MakeConfigReplicated(
+                PlacedRange(1, 1, Replica(Local), Replica("b:1"), Replica("c:1"))));
+            await WaitForIdleAsync(manager);
+            await manager.Partitions[1].RestoreTask.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+            // One hour instead of the production 10 s, so a slow test host cannot reach the floor.
+            long floorL = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 3_600_000;
+            Assert.True(manager.WalAdapter.PersistHlcFloor(1, floorL));
+
+            manager.SystemCoordinator.Send(MakeConfigReplicated(
+                PlacedRange(1, 3, Replica("b:1"), Replica("c:1"), Replica("d:1")), mapVersion: 2));
+            await WaitForIdleAsync(manager);
+
+            // The reclaim runs in the background after the partition left the dictionaries.
+            long deadline = Environment.TickCount64 + 5_000;
+            while (logger.Count(LogLevel.Information, "WAL reclaimed") == 0 && Environment.TickCount64 < deadline)
+                await Task.Delay(10, TestContext.Current.CancellationToken);
+            Assert.Equal(1, logger.Count(LogLevel.Information, "WAL reclaimed"));
+
+            manager.SystemCoordinator.Send(MakeConfigReplicated(
+                PlacedRange(1, 5, Replica("b:1"), Replica("c:1"), Replica(Local, RaftReplicaRole.Learner, since: 5)),
+                mapVersion: 3));
+            await WaitForIdleAsync(manager);
+            await manager.Partitions[1].RestoreTask.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+            Assert.Equal(0, logger.Count(LogLevel.Warning, "Restore HLC floor fallback"));
+            HLCTimestamp now = manager.HybridLogicalClock.SendOrLocalEvent(manager.LocalNodeId);
+            Assert.True(now.L < floorL, $"The node clock {now} took the reclaimed partition's HLC floor {floorL}");
+        }
+    }
+
     // ── Per-partition peer set and quorum seam ───────────────────────────────
 
     [Fact]
