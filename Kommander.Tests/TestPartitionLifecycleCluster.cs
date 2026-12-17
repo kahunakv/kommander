@@ -39,7 +39,8 @@ public sealed class TestPartitionLifecycleCluster
         int port, int nodeId,
         IEnumerable<string> peers,
         int initialPartitions,
-        int maxPartitions)
+        int maxPartitions,
+        IWAL? wal = null)
     {
         RaftConfiguration config = new()
         {
@@ -63,7 +64,7 @@ public sealed class TestPartitionLifecycleCluster
         return new RaftManager(
             config,
             new StaticDiscovery(peers.Select(e => new RaftNode(e)).ToList()),
-            new InMemoryWAL(logger),
+            wal ?? new InMemoryWAL(logger),
             communication,
             new HybridLogicalClock(),
             logger);
@@ -179,6 +180,40 @@ public sealed class TestPartitionLifecycleCluster
     }
 
     /// <summary>
+    /// Waits until no node holds anything of the retired <paramref name="partitionId"/>: no
+    /// hosted partition, no stop still in its drain, and no WAL row. Every node is checked, not
+    /// only the node that committed the removal: the others learn of the tombstone only from the
+    /// map apply. <see cref="RaftManager.GetPartitionMap"/> is no evidence, because it filters
+    /// tombstones out whether or not the partition still runs.
+    /// </summary>
+    private static Task WaitUntilRetiredEverywhere(RaftManager[] nodes, int partitionId, CancellationToken ct) =>
+        WaitForCondition(
+            () => nodes.All(n => !n.HoldsPartitionResources(partitionId) && n.WalAdapter.GetMaxLog(partitionId) == 0),
+            ct, timeoutMs: 20_000);
+
+    /// <summary>
+    /// Asserts that a retired partition stays retired: after several election timeouts no node
+    /// hosts it again, no node wrote a WAL row for it, and no node raised a leader-changed event
+    /// for it. A leftover replica keeps its election timer, so the remaining replicas could elect
+    /// a leader for the removed range and write to it.
+    /// </summary>
+    private static async Task AssertStaysRetired(
+        RaftManager[] nodes, int partitionId, LeaderEventLog leaderEvents, CancellationToken ct)
+    {
+        int eventsAtStop = leaderEvents.Count(partitionId);
+
+        await Task.Delay(TestTimeouts.Scale(1_000), ct);
+
+        foreach (RaftManager n in nodes)
+        {
+            Assert.False(n.HostsPartition(partitionId), $"{n.LocalEndpoint} hosts the retired partition {partitionId}");
+            Assert.Equal(0, n.WalAdapter.GetMaxLog(partitionId));
+        }
+
+        Assert.Equal(eventsAtStop, leaderEvents.Count(partitionId));
+    }
+
+    /// <summary>
     /// Key routing the way a hash-range consumer does it: a key belongs to the range whose
     /// [start, end] contains its unsigned-masked xxHash32.
     /// </summary>
@@ -253,6 +288,42 @@ public sealed class TestPartitionLifecycleCluster
     /// keys that will belong to the new (right) half of the split range and records exactly what
     /// the coordinator asked it to export and where the snapshot was imported.
     /// </summary>
+    /// <summary>Records every leader-changed event per partition, on every node it is attached to.</summary>
+    private sealed class LeaderEventLog
+    {
+        private readonly ConcurrentDictionary<int, int> counts = new();
+
+        public void Attach(RaftManager node) =>
+            node.OnLeaderChanged += (partitionId, _) =>
+            {
+                counts.AddOrUpdate(partitionId, 1, (_, c) => c + 1);
+                return Task.FromResult(true);
+            };
+
+        public int Count(int partitionId) => counts.GetValueOrDefault(partitionId);
+    }
+
+    /// <summary>
+    /// An <see cref="InMemoryWAL"/> that survives <see cref="RaftManager.Dispose"/>, so a node
+    /// restarted over it restores the same log, and that counts the WAL deletes per partition.
+    /// It re-implements <see cref="IWAL"/>, so every member it does not override still maps to
+    /// the <see cref="InMemoryWAL"/> implementation (no forwarding gaps).
+    /// </summary>
+    private sealed class RestartableWAL(ILogger<IRaft> logger) : InMemoryWAL(logger), IWAL, IDisposable
+    {
+        private readonly ConcurrentDictionary<int, int> deletes = new();
+
+        public int DeleteCount(int partitionId) => deletes.GetValueOrDefault(partitionId);
+
+        RaftOperationStatus IWAL.DeletePartitionWAL(int partitionId)
+        {
+            deletes.AddOrUpdate(partitionId, 1, (_, c) => c + 1);
+            return DeletePartitionWAL(partitionId);
+        }
+
+        void IDisposable.Dispose() { /* survives the manager restart */ }
+    }
+
     private sealed class RecordingStateTransfer : IRaftStateMachineTransfer
     {
         private readonly Func<int, List<string>> keysInRightHalfOf;
@@ -464,15 +535,23 @@ public sealed class TestPartitionLifecycleCluster
     /// <summary>
     /// A created partition is a first-class citizen cluster-wide — every node hosts it under
     /// full replication, it elects a leader and serves committed writes — and a removed
-    /// partition is gone for good: its host stops it, reclaims its WAL, the committed map drops
-    /// it everywhere, the node that committed the removal refuses further proposals, and a
-    /// repeated remove is an idempotent success.
+    /// partition is gone for good: every node stops it and reclaims its WAL, no node elects a
+    /// leader for it afterwards, the committed map drops it everywhere, the node that committed
+    /// the removal refuses further proposals, and a repeated remove is an idempotent success.
+    /// <para>The range is led by a node other than the system-partition leader when the removal
+    /// commits. The system-partition leader stops its own copy inside the remove handler; every
+    /// other node, the range leader included, learns of the removal only from the map apply,
+    /// which once skipped the tombstone and left the partition running.</para>
     /// </summary>
     [Fact]
     public async Task CreatePartition_ServesWrites_ThenRemoveStopsItEverywhere()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         RaftManager[] nodes = await AssembleCluster(basePort: 8320, initialPartitions: 1, ct);
+
+        LeaderEventLog leaderEvents = new();
+        foreach (RaftManager n in nodes)
+            leaderEvents.Attach(n);
 
         try
         {
@@ -495,6 +574,19 @@ public sealed class TestPartitionLifecycleCluster
             // Removal is again a system-partition mutation; re-resolve the leader rather than
             // assuming it survived the election churn a fresh partition can cause.
             RaftManager remover = await LeaderOf(nodes, RaftSystemConfig.SystemPartition, ct);
+
+            // Move the range's leadership off the remover, so the removal reaches a running
+            // range leader through the map apply alone.
+            RaftManager rangeLeader = await LeaderOf(nodes, newPartition, ct);
+            if (ReferenceEquals(rangeLeader, remover))
+            {
+                RaftManager other = nodes.First(n => !ReferenceEquals(n, remover));
+                await TransferLeadershipTo(rangeLeader, newPartition, other, ct);
+                rangeLeader = other;
+            }
+
+            Assert.NotSame(remover, rangeLeader);
+
             RaftPartitionLifecycleResult removed = await remover.RemovePartitionAsync(newPartition, ct);
             Assert.True(removed.Success, $"Remove failed: {removed.Status}");
 
@@ -503,6 +595,10 @@ public sealed class TestPartitionLifecycleCluster
             Assert.False(remover.HostsPartition(newPartition));
             Assert.False(remover.Partitions.ContainsKey(newPartition));
             Assert.Equal(0, remover.WalAdapter.GetMaxLog(newPartition));
+
+            // Every other node, the range leader included, stops it too and reclaims its WAL.
+            await WaitUntilRetiredEverywhere(nodes, newPartition, ct);
+            await AssertStaysRetired(nodes, newPartition, leaderEvents, ct);
 
             // Everywhere else the live map drops the range (the tombstone never re-creates it).
             await WaitForCondition(
@@ -588,9 +684,11 @@ public sealed class TestPartitionLifecycleCluster
 
     /// <summary>
     /// A merge collapses two adjacent ranges into the survivor: the survivor's range grows to
-    /// cover the whole hash space on every node, the node that committed the merge stops the
-    /// source partition and reclaims its WAL, writes to keys that used to belong to the source
-    /// now commit on the survivor, and the source partition id is no longer a valid target.
+    /// cover the whole hash space on every node, every node stops the source partition and
+    /// reclaims its WAL (the node that committed the merge inside the merge handler, the others
+    /// through the map apply), no node elects a leader for the source afterwards, writes to keys
+    /// that used to belong to the source now commit on the survivor, and the source partition id
+    /// is no longer a valid target.
     /// </summary>
     [Fact]
     public async Task MergePartitions_AbsorbsSourceRangeIntoSurvivorClusterWide()
@@ -604,8 +702,12 @@ public sealed class TestPartitionLifecycleCluster
             const int sourcePartition = 2;
 
             DeliveryLog delivery = new();
+            LeaderEventLog leaderEvents = new();
             foreach (RaftManager n in nodes)
+            {
                 delivery.Attach(n);
+                leaderEvents.Attach(n);
+            }
 
             // The merge driver must lead both sides of the merge and the system partition.
             RaftManager survivorLeader = await LeaderOf(nodes, survivorPartition, ct);
@@ -637,6 +739,10 @@ public sealed class TestPartitionLifecycleCluster
             Assert.False(survivorLeader.Partitions.ContainsKey(sourcePartition));
             Assert.Equal(0, survivorLeader.WalAdapter.GetMaxLog(sourcePartition));
 
+            // The two other nodes held running replicas of the source; the map apply stops them.
+            await WaitUntilRetiredEverywhere(nodes, sourcePartition, ct);
+            await AssertStaysRetired(nodes, sourcePartition, leaderEvents, ct);
+
             await WaitForCondition(
                 () => nodes.All(n =>
                 {
@@ -666,5 +772,137 @@ public sealed class TestPartitionLifecycleCluster
             foreach (RaftManager n in nodes)
                 await n.LeaveCluster(true, CancellationToken.None);
         }
+    }
+
+    // ── Tombstone WAL reclaim across a restart ────────────────────────────────
+
+    /// <summary>
+    /// A crash between the stop of a removed partition and the delete of its WAL leaves rows of a
+    /// partition that no node creates again. The first map apply of the next process deletes
+    /// them: the tombstone has no executor there, so the delete is safe. After that, a later map
+    /// change does not delete the WAL of the old tombstone again on any node (each delete is one
+    /// durable write on the coordinator loop, per tombstone, per map apply).
+    /// </summary>
+    [Fact]
+    public async Task RemovedPartition_RowsLeftByACrash_AreReclaimedAtRestart_AndNotDeletedAgain()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        InMemoryCommunication comm = new();
+        const int basePort = 8370;
+        string Ep(int i) => $"localhost:{basePort + i}";
+        IEnumerable<string> PeersOf(int nodeId) => Enumerable.Range(1, 3).Where(i => i != nodeId).Select(Ep);
+
+        // Every node keeps its WAL across a restart, as a real process restart does.
+        RestartableWAL[] wals = [new(logger), new(logger), new(logger)];
+        RaftManager[] nodes =
+        [
+            MakeNode(comm, basePort + 1, 1, PeersOf(1), initialPartitions: 1, maxPartitions: 0, wals[0]),
+            MakeNode(comm, basePort + 2, 2, PeersOf(2), initialPartitions: 1, maxPartitions: 0, wals[1]),
+            MakeNode(comm, basePort + 3, 3, PeersOf(3), initialPartitions: 1, maxPartitions: 0, wals[2]),
+        ];
+
+        void Register() => comm.SetNodes(new Dictionary<string, IRaft>
+        {
+            [Ep(1)] = nodes[0],
+            [Ep(2)] = nodes[1],
+            [Ep(3)] = nodes[2],
+        });
+
+        Register();
+        foreach (RaftManager n in nodes)
+            await n.UpdateNodes();
+
+        await Task.WhenAll(nodes.Select(n => n.JoinCluster(ct)));
+        await WaitForCondition(
+            () => nodes.All(n => n.IsInitialized && n.SystemCoordinator.GetMembership().MembershipVersion > 0),
+            ct, timeoutMs: 20_000);
+
+        Task? rejoin = null;
+
+        try
+        {
+            const int removedPartition = 9;
+
+            RaftManager creator = await LeaderOf(nodes, RaftSystemConfig.SystemPartition, ct);
+            RaftPartitionLifecycleResult created = await creator.CreatePartitionAsync(
+                removedPartition, RaftRoutingMode.Unrouted, ct: ct);
+            Assert.True(created.Success, $"Create failed: {created.Status}");
+            await WaitForCondition(() => nodes.All(n => n.HostsPartition(removedPartition)), ct, timeoutMs: 20_000);
+
+            RaftManager remover = await LeaderOf(nodes, RaftSystemConfig.SystemPartition, ct);
+            RaftPartitionLifecycleResult removed = await remover.RemovePartitionAsync(removedPartition, ct);
+            Assert.True(removed.Success, $"Remove failed: {removed.Status}");
+            await WaitUntilRetiredEverywhere(nodes, removedPartition, ct);
+
+            // Crash a node that did not commit the removal, then put back the rows that a crash
+            // between the stop and the WAL delete leaves: the committed tombstone is in its system
+            // log, and nothing in the new process creates the partition again.
+            int victim = Array.FindIndex(nodes, n => !ReferenceEquals(n, remover));
+            nodes[victim].Dispose();
+
+            wals[victim].Write(new List<(int, List<RaftLog>)>
+            {
+                (removedPartition, new List<RaftLog>
+                {
+                    new() { Id = 1, Term = 1, Type = RaftLogType.Committed, LogType = "leftover" }
+                })
+            });
+            Assert.Equal(1, wals[victim].GetMaxLog(removedPartition));
+
+            RaftManager restarted = MakeNode(
+                comm, basePort + victim + 1, victim + 1, PeersOf(victim + 1),
+                initialPartitions: 1, maxPartitions: 0, wals[victim]);
+            nodes[victim] = restarted;
+            Register();
+
+            await restarted.UpdateNodes();
+            rejoin = Task.Run(() => restarted.JoinCluster(ct), ct);
+
+            await WaitForCondition(
+                () => restarted.IsInitialized && wals[victim].GetMaxLog(removedPartition) == 0,
+                ct, timeoutMs: 20_000);
+            Assert.False(restarted.HoldsPartitionResources(removedPartition));
+
+            // A node whose background stop deleted the WAL deletes it once more at its next map
+            // apply, and then records the tombstone as reclaimed. Let that apply happen first.
+            await CreateEverywhere(nodes, partitionId: 10, ct);
+            int[] deletesBefore = [.. wals.Select(w => w.DeleteCount(removedPartition))];
+
+            await CreateEverywhere(nodes, partitionId: 11, ct);
+            int[] deletesAfter = [.. wals.Select(w => w.DeleteCount(removedPartition))];
+
+            Assert.Equal(deletesBefore, deletesAfter);
+            Assert.All(nodes, n => Assert.Equal(0, n.WalAdapter.GetMaxLog(removedPartition)));
+        }
+        finally
+        {
+            if (rejoin is not null)
+            {
+                try { await rejoin.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None); }
+                catch (Exception) { /* convergence is checked above */ }
+            }
+
+            foreach (RaftManager n in nodes)
+                await n.LeaveCluster(true, CancellationToken.None);
+        }
+    }
+
+    /// <summary>
+    /// Creates <paramref name="partitionId"/> through the system-partition leader and waits until
+    /// every node hosts it and its coordinator processed everything that was queued. The map
+    /// apply starts the partitions before it reclaims tombstone WALs, so the drain is what makes
+    /// the reclaim of this apply visible to the caller.
+    /// </summary>
+    private static async Task CreateEverywhere(RaftManager[] nodes, int partitionId, CancellationToken ct)
+    {
+        RaftManager creator = await LeaderOf(nodes, RaftSystemConfig.SystemPartition, ct);
+        RaftPartitionLifecycleResult created = await creator.CreatePartitionAsync(partitionId, RaftRoutingMode.Unrouted, ct: ct);
+        Assert.True(created.Success, $"Create of {partitionId} failed: {created.Status}");
+
+        await WaitForCondition(() => nodes.All(n => n.HostsPartition(partitionId)), ct, timeoutMs: 20_000);
+
+        foreach (RaftManager n in nodes)
+            await n.SystemCoordinator.DrainAsync();
     }
 }

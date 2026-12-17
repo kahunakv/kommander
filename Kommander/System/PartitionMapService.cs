@@ -34,7 +34,8 @@ internal sealed class PartitionMapService
     private readonly Func<string, byte[], bool, CancellationToken, Task<RaftReplicationResult>> replicate;
     private readonly Action<RaftSystemRequest> send;
     private readonly Action<RaftPartitionMap> startPartitions;
-    private readonly Action<int> deletePartitionWAL;
+    private readonly Func<int, RaftOperationStatus> deletePartitionWAL;
+    private readonly Func<int, bool> holdsPartitionResources;
     private readonly Func<int, RaftPartition?> getPartition;
     private readonly Action<int> removePartition;
     private readonly int initialPartitions;
@@ -53,12 +54,25 @@ internal sealed class PartitionMapService
     private readonly PartitionCountLimit partitionCountLimit;
     private readonly ILogger<IRaft> logger;
 
+    /// <summary>
+    /// Tombstones whose WAL this process already deleted. A tombstoned id is never used again
+    /// (<see cref="TryCreatePartition"/> refuses an id that has any entry), so after one successful
+    /// delete no rows of it can come back in this process, and <see cref="InitializePartitions"/>
+    /// skips it. Without the set, every map apply deleted the WAL of every old tombstone again:
+    /// one durable write per tombstone on the coordinator loop.
+    /// <para>The set is in memory on purpose. After a restart it is empty, so the first map apply
+    /// deletes the WAL of each tombstone once. That reclaims the rows that a crash between the
+    /// stop of a partition and the delete of its WAL leaves behind.</para>
+    /// </summary>
+    private readonly HashSet<int> reclaimedTombstones = [];
+
     internal PartitionMapService(
         ConcurrentDictionary<string, string> systemConfiguration,
         Func<string, byte[], bool, CancellationToken, Task<RaftReplicationResult>> replicate,
         Action<RaftSystemRequest> send,
         Action<RaftPartitionMap> startPartitions,
-        Action<int> deletePartitionWAL,
+        Func<int, RaftOperationStatus> deletePartitionWAL,
+        Func<int, bool> holdsPartitionResources,
         Func<int, RaftPartition?> getPartition,
         Action<int> removePartition,
         int initialPartitions,
@@ -82,6 +96,7 @@ internal sealed class PartitionMapService
         this.send = send;
         this.startPartitions = startPartitions;
         this.deletePartitionWAL = deletePartitionWAL;
+        this.holdsPartitionResources = holdsPartitionResources;
         this.getPartition = getPartition;
         this.removePartition = removePartition;
         this.initialPartitions = initialPartitions;
@@ -101,6 +116,16 @@ internal sealed class PartitionMapService
         this.logger = logger;
     }
 
+    /// <summary>
+    /// Applies the committed partition map on this node: starts and updates the hosted
+    /// partitions, stops the ones the map retired or moved away, and reclaims the WAL of each
+    /// tombstone (<see cref="RaftPartitionState.Removed"/>).
+    /// <para><b>Tombstone reclaim.</b> The WAL delete is skipped while this node still holds an
+    /// executor for the partition (<c>holdsPartitionResources</c>): the start step just handed
+    /// that partition to a background drain and stop, which deletes the WAL itself after the
+    /// drain. A delete here would run under a partition that can still write rows. A tombstone
+    /// with no executor is deleted once per process (see <see cref="reclaimedTombstones"/>).</para>
+    /// </summary>
     /// <param name="crashRecovery">
     /// When <see langword="true"/>, re-enqueues Phase 2 for any Splitting or Draining
     /// partition found in the map (crash-recovery path). Must only be set when this node
@@ -129,8 +154,8 @@ internal sealed class PartitionMapService
 
         foreach (RaftPartitionRange range in map.Partitions)
         {
-            if (range.State == RaftPartitionState.Removed)
-                deletePartitionWAL(range.PartitionId);
+            if (range.State == RaftPartitionState.Removed && !reclaimedTombstones.Contains(range.PartitionId))
+                ReclaimTombstoneWal(range.PartitionId);
         }
 
         if (!crashRecovery)
@@ -659,7 +684,7 @@ internal sealed class PartitionMapService
         {
             logger.LogInfoRemovePartitionAlreadyRemoved(partitionId);
             completion?.TrySetResult((RaftOperationStatus.Success, entry.Generation));
-            deletePartitionWAL(partitionId);
+            ReclaimTombstoneWal(partitionId);
             return;
         }
 
@@ -733,12 +758,28 @@ internal sealed class PartitionMapService
             removePartition(partitionId);
         }
 
-        deletePartitionWAL(partitionId);
+        ReclaimTombstoneWal(partitionId);
 
         logger.LogInfoRemovePartitionReclaimedWal(partitionId);
 
         startPartitions(map);
 
         completion?.TrySetResult((RaftOperationStatus.Success, entry.Generation));
+    }
+
+    /// <summary>
+    /// Deletes the WAL of the tombstoned <paramref name="partitionId"/>, unless this node still
+    /// holds an executor for it. In that case the background stop deletes the WAL after its
+    /// drain, and a delete here would run under a partition that can still write rows (the rows
+    /// written after the delete would stay). Records the id in <see cref="reclaimedTombstones"/>
+    /// only when the delete succeeds, so a failed delete is tried again at the next map apply.
+    /// </summary>
+    private void ReclaimTombstoneWal(int partitionId)
+    {
+        if (holdsPartitionResources(partitionId))
+            return;
+
+        if (deletePartitionWAL(partitionId) == RaftOperationStatus.Success)
+            reclaimedTombstones.Add(partitionId);
     }
 }

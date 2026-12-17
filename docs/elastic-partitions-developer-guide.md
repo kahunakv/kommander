@@ -195,8 +195,13 @@ running cluster.
 the earlier generation returns `PartitionMoved`. The survivor remains `Active`. In Phase 2 the
 source becomes `Removed` and the survivor absorbs its range.
 
-**Removed** is a tombstone that `StartUserPartitions` skips. The tombstone remains in the serialized
-map, which lets a node that missed Phase 2 re-run WAL reclamation on restart.
+**Removed** is a tombstone. `StartUserPartitions` never creates a partition for it. The node that
+committed the removal (or the merge) stops its own copy in the handler. Every other node learns of
+the tombstone from the map apply: if the partition still runs there, the apply removes it from
+`manager.Partitions` at once (`HostsPartition` turns false), then drains it, stops it and reclaims
+its WAL in the background. The tombstone remains in the serialized map, so the first map apply after
+a restart reclaims the WAL rows that a crash before the reclaim left. A process reclaims the WAL of a
+tombstone once; later map changes do not delete it again.
 
 ---
 
@@ -257,6 +262,10 @@ On success the coordinator takes these steps.
 3. Reclaim the WAL with `DeletePartitionWAL`.
 4. Call `StartPartitions`, which fires `OnPartitionMapChanged` on the leader. Followers fire it
    through `ConfigReplicated`.
+
+Every other node stops its own copy when it applies the committed map: it drains and stops the
+partition in the background, then reclaims the WAL. The map apply never deletes the WAL of a
+partition whose stop is still in progress.
 
 ### WAL Reclamation
 

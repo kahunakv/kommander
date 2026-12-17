@@ -92,6 +92,18 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
     /// </summary>
     private readonly ConcurrentDictionary<int, RaftPartition> _hotPartitions = new();
 
+    /// <summary>
+    /// Partitions that <see cref="StopUnhostedPartition"/> took out of <see cref="partitions"/>
+    /// and whose background drain, stop and WAL delete have not finished. Such a partition is no
+    /// longer hosted (<see cref="HostsPartition"/> is false), but its executor can still write WAL
+    /// rows, so a map apply must not delete its WAL from under it: the stop deletes the WAL itself,
+    /// after the drain. See <see cref="HoldsPartitionResources"/>.
+    /// <para>The value is the stopped instance. The background task removes only its own entry, so
+    /// a later stop of the same id (the node became a replica again and stopped again) keeps its
+    /// own entry.</para>
+    /// </summary>
+    private readonly ConcurrentDictionary<int, RaftPartition> _stoppingPartitions = new();
+
     /// <summary>Test-visible snapshot of the current hot-partition IDs.</summary>
     internal IEnumerable<int> HotPartitionIds => _hotPartitions.Keys;
 
@@ -1181,7 +1193,9 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
     /// replica set means legacy full replication and is hosted unconditionally. A partition this
     /// node stopped being a replica of is drained, stopped, and its WAL reclaimed — safe because
     /// the absence from the committed replica set is exactly the final <c>RemoveReplica</c>
-    /// commit, so no later configuration of the range can need this node's copy.
+    /// commit, so no later configuration of the range can need this node's copy. A partition
+    /// whose entry is a tombstone (<see cref="RaftPartitionState.Removed"/>) is stopped the same
+    /// way and is never created again.
     /// </para>
     /// <para>
     /// This overload is the production path: it carries the map's
@@ -1219,16 +1233,24 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
     {
         foreach (RaftPartitionRange range in ranges)
         {
-            // Tombstone entries must never re-create a stopped partition.
+            // A tombstone never creates a partition. It stops one that still runs here: the node
+            // that committed the removal (or the merge) stopped its own copy already, but every
+            // other node learns of the removal only here. The tombstone keeps its replica set, so
+            // the hostsIt check below never stops it. Without this call the partition kept its
+            // executor and its election timer until a restart, HostsPartition stayed true, and
+            // the map apply deleted its WAL from under it.
             if (range.State == RaftPartitionState.Removed)
+            {
+                StopUnhostedPartition(range.PartitionId, removedFromMap: true);
                 continue;
+            }
 
             bool hostsIt = range.Replicas.Count == 0 // legacy full replication
                            || range.Replicas.Any(r => r.Endpoint == LocalEndpoint);
 
             if (!hostsIt)
             {
-                StopUnhostedPartition(range.PartitionId);
+                StopUnhostedPartition(range.PartitionId, removedFromMap: false);
                 continue;
             }
 
@@ -1286,18 +1308,31 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
     }
 
     /// <summary>
-    /// Stops hosting a partition this node is no longer a replica of: the partition is removed
-    /// from the routing dictionaries immediately (no new proposals land on it), then drained,
-    /// stopped, and its WAL reclaimed in the background. Reclaiming here is safe because the
-    /// committed map no longer lists this node in the range's replica set — the final
-    /// <c>RemoveReplica</c> commit — so no future configuration of the range can require this
-    /// node's copy. Runs off the coordinator loop so map application never blocks on a drain.
+    /// Stops hosting a partition that the committed map no longer gives to this node: the
+    /// partition is removed from the routing dictionaries immediately (no new proposals land on
+    /// it), then drained, stopped, and its WAL reclaimed in the background. Two map changes come
+    /// here, and in both no future configuration of the range can require this node's copy:
+    /// <list type="bullet">
+    /// <item>The committed replica set no longer lists this node (the final <c>RemoveReplica</c>
+    /// commit).</item>
+    /// <item>The range is a tombstone (<see cref="RaftPartitionState.Removed"/>): a
+    /// <c>RemovePartition</c> or the second phase of a merge retired it, and a tombstoned id is
+    /// never used again.</item>
+    /// </list>
+    /// <para>Runs off the coordinator loop so map application never blocks on a drain. Returns
+    /// at once when the node does not host the partition, so a repeated map apply does nothing.
+    /// From the moment the partition leaves <see cref="partitions"/> until its WAL is deleted it
+    /// stays in <see cref="_stoppingPartitions"/>, so that <see cref="HoldsPartitionResources"/>
+    /// keeps the map apply from deleting the WAL under the drain.</para>
     /// </summary>
-    private void StopUnhostedPartition(int partitionId)
+    private void StopUnhostedPartition(int partitionId, bool removedFromMap)
     {
         if (!partitions.TryGetValue(partitionId, out RaftPartition? partition))
             return;
 
+        // Registered before the partition leaves the routing dictionaries, so there is no moment
+        // in which neither dictionary holds it while its executor still runs.
+        _stoppingPartitions[partitionId] = partition;
         RemovePartition(partitionId);
 
         Support.Parallelization.FireAndForget.Observe(Task.Run(async () =>
@@ -1310,8 +1345,8 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
 
                 if (Logger.IsEnabled(LogLevel.Information))
                     Logger.LogInformation(
-                        "[{Endpoint}] Stopped hosting partition {PartitionId} (no longer a replica); WAL reclaimed",
-                        LocalEndpoint, partitionId);
+                        "[{Endpoint}] Stopped hosting partition {PartitionId} ({Reason}); WAL reclaimed",
+                        LocalEndpoint, partitionId, removedFromMap ? "removed from the partition map" : "no longer a replica");
             }
             catch (Exception ex)
             {
@@ -1319,8 +1354,23 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
                     "StopUnhostedPartition: partition {PartitionId}: {Message}",
                     partitionId, ex.Message);
             }
+            finally
+            {
+                _stoppingPartitions.TryRemove(new KeyValuePair<int, RaftPartition>(partitionId, partition));
+            }
         }), Logger, "StopUnhostedPartition");
     }
+
+    /// <summary>
+    /// True when this node still holds a running executor for <paramref name="partitionId"/>:
+    /// the partition is hosted, or <see cref="StopUnhostedPartition"/> took it out of the routing
+    /// dictionaries and its background drain, stop and WAL delete have not finished. The map
+    /// apply reads this before it deletes the WAL of a tombstone. <see cref="HostsPartition"/>
+    /// alone is not sufficient, because it turns false before the drain starts, and the drain can
+    /// still write WAL rows.
+    /// </summary>
+    internal bool HoldsPartitionResources(int partitionId) =>
+        partitions.ContainsKey(partitionId) || _stoppingPartitions.ContainsKey(partitionId);
 
     /// <summary>
     /// Returns the peer set for one partition: the range's replica set (minus self) when the
