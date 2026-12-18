@@ -19,4 +19,19 @@ internal static class RaftPeers
 
         return null;
     }
+
+    /// <summary>Enumerates a peer list by index with a struct enumerator (no boxed List enumerator).</summary>
+    public static PeerEnumerable Each(IReadOnlyList<RaftNode> nodes) => new(nodes);
+
+    public readonly struct PeerEnumerable(IReadOnlyList<RaftNode> nodes)
+    {
+        public PeerEnumerator GetEnumerator() => new(nodes);
+    }
+
+    public struct PeerEnumerator(IReadOnlyList<RaftNode> nodes)
+    {
+        private int index = -1;
+        public RaftNode Current => nodes[index];
+        public bool MoveNext() => ++index < nodes.Count;
+    }
 }

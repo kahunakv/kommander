@@ -174,7 +174,7 @@ internal sealed class BackfillSender
         long nowTicks = contiguous ? host.GetMonotonicTimestamp() : 0;
 
         // Every peer (voters and learners): host.Nodes already excludes self.
-        foreach (RaftNode node in host.Nodes)
+        foreach (RaftNode node in RaftPeers.Each(host.Nodes))
         {
             if (AppendLogToNode(node, ticketId, logs, grpcLogCache: grpcLogCache) && contiguous)
                 tracker.RecordResolutionShipped(node.Endpoint, minId, maxId, nowTicks);
@@ -195,7 +195,7 @@ internal sealed class BackfillSender
             return;
 
         long nowTicks = host.GetMonotonicTimestamp();
-        foreach (RaftNode node in host.Nodes)
+        foreach (RaftNode node in RaftPeers.Each(host.Nodes))
             tracker.RecordResolutionShipped(node.Endpoint, minId, maxId, nowTicks);
     }
 

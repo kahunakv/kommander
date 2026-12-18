@@ -328,7 +328,7 @@ internal sealed class LogReplicator
         RaftProposalQuorum proposalQuorum = RaftProposalQuorumPool.Rent(logs, autoCommit, ticketId, nowTicks);
         proposalQuorum.ExpectLocalDurability(host.LocalEndpoint);
 
-        foreach (RaftNode node in host.Nodes)
+        foreach (RaftNode node in RaftPeers.Each(host.Nodes))
         {
             if (node.Endpoint == host.LocalEndpoint)
                 throw new RaftException("Corrupted nodes");
@@ -345,7 +345,7 @@ internal sealed class LogReplicator
             return null;
 
         AppendLogsGrpcLogCache grpcLogCache = new();
-        foreach (RaftNode node in host.Nodes)
+        foreach (RaftNode node in RaftPeers.Each(host.Nodes))
             sender.AppendLogToNode(node, ticketId, logs, grpcLogCache: grpcLogCache);
 
         if (fanoutStartTicks != 0)

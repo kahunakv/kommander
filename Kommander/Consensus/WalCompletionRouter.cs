@@ -43,6 +43,7 @@ internal sealed class WalCompletionRouter
     private readonly LogApplicator applier;
     private readonly FollowerApplyLane applyLane;
     private readonly BackfillSender sender;
+    private readonly RaftPartitionLogThrottle logThrottle;
     private readonly IRaftOperationReplySink replySink;
     private readonly ILogger<IRaft> logger;
 
@@ -67,6 +68,7 @@ internal sealed class WalCompletionRouter
         LogApplicator applier,
         FollowerApplyLane applyLane,
         BackfillSender sender,
+        RaftPartitionLogThrottle logThrottle,
         IRaftOperationReplySink replySink,
         ILogger<IRaft> logger,
         Func<string, Task> revertUnpublishedPromotionAsync,
@@ -79,6 +81,7 @@ internal sealed class WalCompletionRouter
         this.applier = applier;
         this.applyLane = applyLane;
         this.sender = sender;
+        this.logThrottle = logThrottle;
         this.replySink = replySink;
         this.logger = logger;
         this.revertUnpublishedPromotionAsync = revertUnpublishedPromotionAsync;
@@ -442,7 +445,7 @@ internal sealed class WalCompletionRouter
         // does not re-scan host.Nodes with a closure-allocating LINQ Any on every propose.
         bool hasVoterPeer = false;
 
-        foreach (RaftNode node in host.Nodes)
+        foreach (RaftNode node in RaftPeers.Each(host.Nodes))
         {
             if (node.Endpoint == host.LocalEndpoint)
                 throw new RaftException("Corrupted nodes");
@@ -1163,8 +1166,7 @@ internal sealed class WalCompletionRouter
             long presentIndex = wal.GetPresentIndex();
             if (presentIndex >= 0 && maxBatchId > presentIndex)
             {
-                logger.LogWarning("[{LocalEndpoint}/{PartitionId}/{State}] Withholding Success ack for batch through {MaxBatchId}: presence frontier {PresentIndex} does not cover it (batch landed over a gap) — reporting LogMismatch so the leader backfills.",
-                    host.LocalEndpoint, host.PartitionId, coreState.NodeState, maxBatchId, presentIndex);
+                logThrottle.LogOverGapAckWithheld(maxBatchId, presentIndex);
                 ackStatus = RaftOperationStatus.LogMismatch;
                 ackIndex = presentIndex;
             }

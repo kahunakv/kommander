@@ -58,6 +58,9 @@ internal sealed class FollowerApplyLane
     /// <summary>Backlog, in entry caps (<see cref="RaftConfiguration.FollowerApplyTurnBudget"/>), that a turn lets stand before it delivers the excess too.</summary>
     internal const int BacklogHighWaterTurns = 8;
 
+    /// <summary>The apply turn carries no data, so one shared request serves every post.</summary>
+    private static readonly RaftRequest ApplyCommittedEntriesRequest = new(RaftRequestType.ApplyCommittedEntries);
+
     /// <summary>
     /// Hard bound on the backlog. Reached only if the head stops being deliverable while commits keep
     /// arriving; the backlog is then dropped and the WAL drain delivers from the cursor, as it did for
@@ -321,7 +324,7 @@ internal sealed class FollowerApplyLane
 
         try
         {
-            post(new RaftRequest(RaftRequestType.ApplyCommittedEntries));
+            post(ApplyCommittedEntriesRequest);
         }
         catch (InvalidOperationException)
         {

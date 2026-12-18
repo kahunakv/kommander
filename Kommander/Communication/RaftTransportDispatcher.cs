@@ -40,7 +40,6 @@ internal sealed class RaftTransportDispatcher : IDisposable
         private readonly record struct QueuedMessage(RaftResponderRequest Request, long PayloadBytes);
 
         private readonly Channel<QueuedMessage> _channel;
-        private readonly CancellationTokenSource _cts = new();
         private readonly Task _loop;
         private readonly long _maxQueuedPayloadBytes;
         private readonly ILogger<IRaft> _logger;
@@ -123,7 +122,7 @@ internal sealed class RaftTransportDispatcher : IDisposable
             }
 
             _loop = Task.Run(() =>
-                RunAsync(manager, node, communication, logger, _cts.Token));
+                RunAsync(manager, node, communication, logger));
 
             // The loop only surfaces to a Wait in Dispose, which not every shutdown reaches; an
             // unobserved fault here would otherwise re-throw on the finalizer thread.
@@ -330,10 +329,8 @@ internal sealed class RaftTransportDispatcher : IDisposable
 
         internal void Stop()
         {
-            // Only complete the channel writer so the worker drains remaining items
-            // before exiting. Do NOT cancel _cts here — cancelling it causes
-            // WaitToReadAsync to throw OperationCanceledException and the worker breaks
-            // out of its loop before buffered messages are sent.
+            // Completing the channel writer is the only stop signal: the worker sends what is
+            // still buffered and then its wait reports the channel as completed.
             _channel.Writer.TryComplete();
         }
 
@@ -341,10 +338,6 @@ internal sealed class RaftTransportDispatcher : IDisposable
         {
             Stop(); // complete channel writer; worker will drain naturally
             try { _loop.Wait(TimeSpan.FromSeconds(5)); } catch { /* ignore shutdown races */ }
-            // Hard-abort: unblock WaitToReadAsync if the worker is somehow still waiting
-            // (e.g. slow drain, stuck in a long send). Worker will exit on next iteration.
-            _cts.Cancel();
-            _cts.Dispose();
         }
 
         // ── Worker loop ───────────────────────────────────────────────────────
@@ -353,8 +346,7 @@ internal sealed class RaftTransportDispatcher : IDisposable
             RaftManager manager,
             RaftNode node,
             ICommunication communication,
-            ILogger<IRaft> logger,
-            CancellationToken token)
+            ILogger<IRaft> logger)
         {
             ChannelReader<QueuedMessage> reader = _channel.Reader;
             List<QueuedMessage> batch = new(MaxBatchSize);
@@ -364,15 +356,11 @@ internal sealed class RaftTransportDispatcher : IDisposable
                 // A carried-over message already makes a frame; only an empty hand waits.
                 if (!_hasCarry)
                 {
-                    try
-                    {
-                        if (!await reader.WaitToReadAsync(token).ConfigureAwait(false))
-                            break; // channel completed normally
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        break; // hard abort from Dispose(); fall through to post-loop drain
-                    }
+                    // No cancellation token: with one, a single-reader channel allocates a waiter
+                    // for every wait, and without one it reuses the same waiter. Stop() completes
+                    // the channel, which ends this wait with false once the queue is empty.
+                    if (!await reader.WaitToReadAsync().ConfigureAwait(false))
+                        break; // channel completed
                 }
 
                 // Drain whatever is immediately available to form a natural batch, within the
@@ -398,7 +386,7 @@ internal sealed class RaftTransportDispatcher : IDisposable
             }
 
             // Post-loop drain: flush any items that were buffered before the channel was
-            // completed or before the hard-abort token fired. This covers the window where
+            // completed. This covers the window where
             // Stop() (channel complete) races with the last Enqueue() call.
             // FillBatch clears first — batch may hold the last-processed set from the main loop;
             // the drain must only send messages that have NOT yet been dispatched (including a

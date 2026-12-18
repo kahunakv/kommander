@@ -534,21 +534,7 @@ public sealed class RaftPartition : IDisposable
             return;
         }
 
-        executor.Post(new(
-            RaftRequestType.AppendLogs,
-            request.Term,
-            0,
-            request.Time,
-            request.Endpoint,
-            RaftOperationStatus.Success,
-            request.Logs,
-            preVote: false,
-            prevLogIndex: request.PrevLogIndex,
-            prevLogTerm: request.PrevLogTerm,
-            quiesce: request.Quiesce,
-            retentionFloor: request.RetentionFloor,
-            retentionBudget: request.RetentionBudget
-        ));
+        executor.Post(new RaftRequest(request));
     }
     
     /// <summary>
@@ -558,20 +544,7 @@ public sealed class RaftPartition : IDisposable
     /// <returns></returns>
     public void CompleteAppendLogs(CompleteAppendLogsRequest request)
     {
-        executor.Post(new(
-            RaftRequestType.CompleteAppendLogs,
-            request.Term,
-            request.CommitIndex,
-            request.Time,
-            request.Endpoint,
-            request.Status,
-            null,
-            durableIndex: request.DurableIndex,
-            walStallMs: request.WalStallMs,
-            presentIndex: request.PresentIndex,
-            presentTerm: request.PresentTerm,
-            seedIndex: request.SeedIndex
-        ));
+        executor.Post(new RaftRequest(request));
     }
 
     /// <summary>

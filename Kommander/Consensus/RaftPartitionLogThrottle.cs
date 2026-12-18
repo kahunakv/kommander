@@ -336,6 +336,49 @@ internal sealed class RaftPartitionLogThrottle
         suppressedHoleReportLogs = 0;
     }
 
+    // Throttle for the over-gap ack: a follower that holds a hole gets every later live batch above
+    // it, so the withheld ack repeats on every batch until the leader's backfill closes the hole.
+    // Executor thread only.
+    private long lastOverGapAckLogTicks;
+    private int suppressedOverGapAckLogs;
+
+    /// <summary>
+    /// Reports that this follower withheld the Success ack of a batch that landed above a hole in
+    /// its log and reported LogMismatch in its place, at most once per second per partition with
+    /// the count suppressed since the last line.
+    /// </summary>
+    /// <remarks>
+    /// Warning, for the reason <see cref="LogHeartbeatHoleReport"/> gives: a hole that stays open
+    /// means the backfill is not landing. The line used to be written for every batch. A follower
+    /// that fell behind a loaded leader then wrote more than ten thousand of them a second
+    /// (137,000 to 165,000 lines in a 12 s Kommander.Benchmark run over gRPC and RocksDB), on the
+    /// node that was already the slow one.
+    /// </remarks>
+    public void LogOverGapAckWithheld(long maxBatchId, long presentIndex)
+    {
+        long now = host.GetMonotonicTimestamp();
+
+        if (lastOverGapAckLogTicks != 0 && (now - lastOverGapAckLogTicks) < Stopwatch.Frequency)
+        {
+            suppressedOverGapAckLogs++;
+            return;
+        }
+
+        lastOverGapAckLogTicks = now;
+
+        logger.LogWarning(
+            "[{LocalEndpoint}/{PartitionId}/{State}] Withholding Success ack for batch through {MaxBatchId}: presence frontier {PresentIndex} does not cover it (batch landed over a gap) — reporting LogMismatch so the leader backfills. suppressedSinceLastLine={Suppressed}",
+            host.LocalEndpoint,
+            host.PartitionId,
+            coreState.NodeState,
+            maxBatchId,
+            presentIndex,
+            suppressedOverGapAckLogs
+        );
+
+        suppressedOverGapAckLogs = 0;
+    }
+
     /// <summary>
     /// DIAGNOSTIC. Records that the no-progress pause skipped one backfill batch to a peer.
     /// </summary>

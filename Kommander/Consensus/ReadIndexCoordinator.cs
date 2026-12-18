@@ -227,7 +227,7 @@ internal sealed class ReadIndexCoordinator
 
         int votersTotal = 1;  // the local leader
         int acked = 0;
-        foreach (RaftNode node in host.Nodes)
+        foreach (RaftNode node in RaftPeers.Each(host.Nodes))
         {
             if (!host.IsVoter(node.Endpoint))
                 continue;
@@ -355,7 +355,7 @@ internal sealed class ReadIndexCoordinator
     {
         int votersTotal = 1;    // the local leader
         voterAckScratch.Clear();
-        foreach (RaftNode node in host.Nodes)
+        foreach (RaftNode node in RaftPeers.Each(host.Nodes))
         {
             if (!host.IsVoter(node.Endpoint))
                 continue;
