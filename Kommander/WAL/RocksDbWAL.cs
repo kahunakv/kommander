@@ -1398,6 +1398,14 @@ public class RocksDbWAL : IWAL, IDisposable
             {
                 try
                 {
+                    // On Windows the enumeration fills the length from the directory entry, and NTFS
+                    // updates that entry only when the file is closed: the log that the engine is
+                    // appending to, which is the one that grows, read as 0 bytes. Refresh asks for
+                    // the file's own attributes, which hold the current length. Elsewhere the
+                    // length is read from the file on first use, so there is nothing to refresh.
+                    if (OperatingSystem.IsWindows())
+                        file.Refresh();
+
                     total += file.Length;
                 }
                 catch (IOException)

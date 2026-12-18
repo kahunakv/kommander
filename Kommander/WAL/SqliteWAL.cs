@@ -221,7 +221,20 @@ public class SqliteWAL : IWAL, IDisposable
         this.revision = revision;
         this.logger = logger;
         this.syncWrites = syncWrites;
-        this.shardCount = ResolveShardCount(shardCount);
+
+        try
+        {
+            this.shardCount = ResolveShardCount(shardCount);
+        }
+        catch
+        {
+            // ResolveShardCount opens the metadata database before it can refuse the shard count. The
+            // caller gets no instance to dispose when this constructor throws, so the connection is
+            // closed here. Left open, it held raft_metadata_{revision}.db until a finalizer closed it.
+            metaDataConnection?.Dispose();
+            metaDataConnection = null;
+            throw;
+        }
     }
 
     // ── Shard routing ─────────────────────────────────────────────────────────

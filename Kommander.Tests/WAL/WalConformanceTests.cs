@@ -13,14 +13,27 @@ namespace Kommander.Tests.WAL;
 /// <para>Adapters that do not persist checkpoint metadata (e.g. InMemoryWAL) set
 /// <see cref="SupportsCheckpoints"/> to <c>false</c> to skip checkpoint-specific assertions.</para>
 /// </summary>
-public abstract class WalConformanceTests
+public abstract class WalConformanceTests : IDisposable
 {
+    private readonly TestTempDirectories tempDirectories = new();
+
     /// <summary>
-    /// Creates a fresh adapter instance. The out <paramref name="cleanup"/> action should release
-    /// any temporary resources (directories, files) created alongside the adapter.
-    /// The adapter itself is disposed by each test via <c>using</c>.
+    /// Creates a fresh adapter instance. The adapter itself is disposed by each test via <c>using</c>.
+    ///
+    /// <para>The out <paramref name="cleanup"/> action runs in the test's <c>finally</c> block, while
+    /// the adapter is still open. It may release only what can be released under an open adapter. A
+    /// data directory cannot: take it from <see cref="CreateTempDirectory"/>, which deletes it after
+    /// the test has closed the adapter.</para>
     /// </summary>
     protected abstract IWAL CreateWal(out Action cleanup);
+
+    /// <summary>
+    /// Creates a data directory for an adapter. It is deleted when the test class is disposed, after
+    /// the test's <c>using</c> has closed the adapter; see <see cref="TestTempDirectories"/>.
+    /// </summary>
+    protected string CreateTempDirectory(string prefix) => tempDirectories.Create(prefix);
+
+    public void Dispose() => tempDirectories.Dispose();
 
     /// <summary>
     /// Override to <c>false</c> for adapters that do not persist checkpoint log types
@@ -2124,15 +2137,17 @@ public abstract class WalConformanceTests
 /// These cannot be expressed in the abstract conformance suite because they depend on
 /// file-system state and the internal connection dictionary.
 /// </summary>
-public sealed class SqliteDeletePartitionWalTests
+public sealed class SqliteDeletePartitionWalTests : IDisposable
 {
-    private static (SqliteWAL Wal, string Dir, Action Cleanup) BuildWal()
+    private readonly TestTempDirectories tempDirectories = new();
+
+    public void Dispose() => tempDirectories.Dispose();
+
+    private (SqliteWAL Wal, string Dir) BuildWal()
     {
-        string dir = Path.Combine(Path.GetTempPath(), $"sqlite-del-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(dir);
+        string dir = tempDirectories.Create("sqlite-del");
         SqliteWAL wal = new(dir, "rev1", NullLogger<IRaft>.Instance, syncWrites: false);
-        Action cleanup = () => { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); };
-        return (wal, dir, cleanup);
+        return (wal, dir);
     }
 
     /// <summary>
@@ -2143,17 +2158,13 @@ public sealed class SqliteDeletePartitionWalTests
     [Fact]
     public void DeletePartitionWAL_NeverWrittenPartition_DoesNotCreateDbFile()
     {
-        (SqliteWAL wal, string dir, Action cleanup) = BuildWal();
+        (SqliteWAL wal, string dir) = BuildWal();
         using (wal)
         {
-            try
-            {
-                RaftOperationStatus status = wal.DeletePartitionWAL(42);
+            RaftOperationStatus status = wal.DeletePartitionWAL(42);
 
-                Assert.Equal(RaftOperationStatus.Success, status);
-                Assert.Empty(Directory.GetFiles(dir, "raft42_*.db"));
-            }
-            finally { cleanup(); }
+            Assert.Equal(RaftOperationStatus.Success, status);
+            Assert.Empty(Directory.GetFiles(dir, "raft42_*.db"));
         }
     }
 
@@ -2165,28 +2176,24 @@ public sealed class SqliteDeletePartitionWalTests
     [Fact]
     public void DeletePartitionWAL_EvictsConnection_SubsequentWriteOpensNewConnection()
     {
-        (SqliteWAL wal, string dir, Action cleanup) = BuildWal();
+        (SqliteWAL wal, _) = BuildWal();
         using (wal)
         {
-            try
-            {
-                // Write data, then delete.
-                wal.Write([(55, [new RaftLog { Id = 1, Term = 1, Type = RaftLogType.Committed, LogType = "t" }])]);
-                Assert.Single(wal.ReadLogs(55));
+            // Write data, then delete.
+            wal.Write([(55, [new RaftLog { Id = 1, Term = 1, Type = RaftLogType.Committed, LogType = "t" }])]);
+            Assert.Single(wal.ReadLogs(55));
 
-                RaftOperationStatus deleteStatus = wal.DeletePartitionWAL(55);
-                Assert.Equal(RaftOperationStatus.Success, deleteStatus);
+            RaftOperationStatus deleteStatus = wal.DeletePartitionWAL(55);
+            Assert.Equal(RaftOperationStatus.Success, deleteStatus);
 
-                // After delete, reads must return empty.
-                Assert.Empty(wal.ReadLogs(55));
+            // After delete, reads must return empty.
+            Assert.Empty(wal.ReadLogs(55));
 
-                // Write again — must open a fresh connection without error.
-                RaftOperationStatus writeStatus = wal.Write(
-                    [(55, [new RaftLog { Id = 1, Term = 1, Type = RaftLogType.Committed, LogType = "t2" }])]);
-                Assert.Equal(RaftOperationStatus.Success, writeStatus);
-                Assert.Single(wal.ReadLogs(55));
-            }
-            finally { cleanup(); }
+            // Write again — must open a fresh connection without error.
+            RaftOperationStatus writeStatus = wal.Write(
+                [(55, [new RaftLog { Id = 1, Term = 1, Type = RaftLogType.Committed, LogType = "t2" }])]);
+            Assert.Equal(RaftOperationStatus.Success, writeStatus);
+            Assert.Single(wal.ReadLogs(55));
         }
     }
 }
@@ -2209,14 +2216,8 @@ public sealed class SqliteWalConformanceTests : WalConformanceTests
 {
     protected override IWAL CreateWal(out Action cleanup)
     {
-        string path = Path.Combine(Path.GetTempPath(), $"wal-conform-sqlite-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(path);
-        cleanup = () =>
-        {
-            if (Directory.Exists(path))
-                Directory.Delete(path, recursive: true);
-        };
-        return new SqliteWAL(path, "wal", NullLogger<IRaft>.Instance, syncWrites: false);
+        cleanup = () => { };
+        return new SqliteWAL(CreateTempDirectory("wal-conform-sqlite"), "wal", NullLogger<IRaft>.Instance, syncWrites: false);
     }
 }
 
@@ -2229,14 +2230,8 @@ public sealed class SqliteWalSingleShardConformanceTests : WalConformanceTests
 {
     protected override IWAL CreateWal(out Action cleanup)
     {
-        string path = Path.Combine(Path.GetTempPath(), $"wal-conform-sqlite-s1-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(path);
-        cleanup = () =>
-        {
-            if (Directory.Exists(path))
-                Directory.Delete(path, recursive: true);
-        };
-        return new SqliteWAL(path, "wal", NullLogger<IRaft>.Instance, syncWrites: false, shardCount: 1);
+        cleanup = () => { };
+        return new SqliteWAL(CreateTempDirectory("wal-conform-sqlite-s1"), "wal", NullLogger<IRaft>.Instance, syncWrites: false, shardCount: 1);
     }
 }
 
@@ -2248,13 +2243,7 @@ public sealed class RocksDbWalConformanceTests : WalConformanceTests
 
     protected override IWAL CreateWal(out Action cleanup)
     {
-        string path = Path.Combine(Path.GetTempPath(), $"wal-conform-rocksdb-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(path);
-        cleanup = () =>
-        {
-            if (Directory.Exists(path))
-                Directory.Delete(path, recursive: true);
-        };
-        return new RocksDbWAL(path, "wal", NullLogger<IRaft>.Instance, syncWrites: false);
+        cleanup = () => { };
+        return new RocksDbWAL(CreateTempDirectory("wal-conform-rocksdb"), "wal", NullLogger<IRaft>.Instance, syncWrites: false);
     }
 }

@@ -18,12 +18,27 @@ namespace Kommander.Tests.Scheduler;
 /// concrete subclasses at the bottom of the file.
 /// All tests drive the coordinator directly (no real Raft quorum needed).
 /// </summary>
-public abstract class PartitionLifecycleTests
+public abstract class PartitionLifecycleTests : IDisposable
 {
+    private readonly TestTempDirectories tempDirectories = new();
+
     // ── WAL factory ───────────────────────────────────────────────────────────
 
-    /// <summary>Creates a fresh WAL instance. <paramref name="cleanup"/> releases any temp resources.</summary>
+    /// <summary>
+    /// Creates a fresh WAL instance. <paramref name="cleanup"/> runs in the test's <c>finally</c>
+    /// block, while the manager still holds the WAL open, so it may release only what can be released
+    /// under an open WAL. A data directory comes from <see cref="CreateTempDirectory"/>.
+    /// </summary>
     protected abstract IWAL CreateWal(out Action cleanup);
+
+    /// <summary>
+    /// Creates a data directory for a WAL. It is deleted when the test class is disposed, after the
+    /// test's <c>using</c> has disposed the manager and, with it, the WAL; see
+    /// <see cref="TestTempDirectories"/>.
+    /// </summary>
+    protected string CreateTempDirectory(string prefix) => tempDirectories.Create(prefix);
+
+    public void Dispose() => tempDirectories.Dispose();
 
     // ── Builders ──────────────────────────────────────────────────────────────
 
@@ -730,14 +745,8 @@ public sealed class SqlitePartitionLifecycleTests : PartitionLifecycleTests
 {
     protected override IWAL CreateWal(out Action cleanup)
     {
-        string path = Path.Combine(Path.GetTempPath(), $"lifecycle-sqlite-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(path);
-        cleanup = () =>
-        {
-            if (Directory.Exists(path))
-                Directory.Delete(path, recursive: true);
-        };
-        return new SqliteWAL(path, "wal", NullLogger<IRaft>.Instance, syncWrites: false);
+        cleanup = () => { };
+        return new SqliteWAL(CreateTempDirectory("lifecycle-sqlite"), "wal", NullLogger<IRaft>.Instance, syncWrites: false);
     }
 }
 
@@ -745,13 +754,7 @@ public sealed class RocksDbPartitionLifecycleTests : PartitionLifecycleTests
 {
     protected override IWAL CreateWal(out Action cleanup)
     {
-        string path = Path.Combine(Path.GetTempPath(), $"lifecycle-rocksdb-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(path);
-        cleanup = () =>
-        {
-            if (Directory.Exists(path))
-                Directory.Delete(path, recursive: true);
-        };
-        return new RocksDbWAL(path, "wal", NullLogger<IRaft>.Instance, syncWrites: false);
+        cleanup = () => { };
+        return new RocksDbWAL(CreateTempDirectory("lifecycle-rocksdb"), "wal", NullLogger<IRaft>.Instance, syncWrites: false);
     }
 }
