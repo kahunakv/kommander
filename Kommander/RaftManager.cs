@@ -98,11 +98,59 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
     /// longer hosted (<see cref="HostsPartition"/> is false), but its executor can still write WAL
     /// rows, so a map apply must not delete its WAL from under it: the stop deletes the WAL itself,
     /// after the drain. See <see cref="HoldsPartitionResources"/>.
-    /// <para>The value is the stopped instance. The background task removes only its own entry, so
-    /// a later stop of the same id (the node became a replica again and stopped again) keeps its
-    /// own entry.</para>
+    /// <para>While an id is here, the map apply does not create a new copy of it either
+    /// (<see cref="DeferHostingUntilStopEnds"/>): the new executor would restore from the WAL that
+    /// this stop is about to delete. So two stops of one id do not overlap.</para>
+    /// <para>The value is the stopped instance, and the background task removes only its own
+    /// entry. That is a guard: if a later stop of the same id were registered, an earlier task
+    /// could not remove its entry.</para>
     /// </summary>
     private readonly ConcurrentDictionary<int, RaftPartition> _stoppingPartitions = new();
+
+    /// <summary>
+    /// Partition ids that the committed map gives to this node again while the background stop of
+    /// the old copy still runs (the id is in <see cref="_stoppingPartitions"/>). The map apply
+    /// does not create the new copy in that state: its executor would restore from the WAL that
+    /// the old copy can still write, and that the old stop deletes at its end. The old stop asks
+    /// the system coordinator to apply the committed map again when it ends, and that apply
+    /// creates the copy. See <see cref="DeferHostingUntilStopEnds"/>.
+    /// <para>An entry is a request, not a decision: the later apply reads the map of that moment,
+    /// so a node that was removed from the range again in the meantime does not host it.</para>
+    /// </summary>
+    private readonly ConcurrentDictionary<int, byte> _pendingRehosts = new();
+
+    /// <summary>
+    /// Upper bound on the drain of a partition that <see cref="StopUnhostedPartition"/> stops.
+    /// The barrier is a Maintenance request, and higher-priority work can starve it without end
+    /// (see <see cref="DrainBarrierTimeout"/>). Without a bound, a starved barrier kept the id in
+    /// <see cref="_stoppingPartitions"/> until a restart: the node could not host the range again
+    /// and the WAL of a tombstone was never reclaimed. The drain is best-effort, because
+    /// <see cref="RaftPartition.Stop"/> halts the executor afterward.
+    /// </summary>
+    internal TimeSpan UnhostedStopDrainTimeout = DrainBarrierTimeout;
+
+    /// <summary>
+    /// Upper bound on the wait for the WAL scheduler to finish the writes of a stopped partition
+    /// before <see cref="StopUnhostedPartition"/> deletes its WAL. A stopped executor queues no
+    /// new write, so the depth only falls, and only a stalled device keeps it above zero. The
+    /// bound is long for that reason: during a stall the node can do nothing useful with the
+    /// range anyway.
+    /// </summary>
+    internal TimeSpan UnhostedStopWalQuiesceTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Test hook. The background task of <see cref="StopUnhostedPartition"/> awaits it after the
+    /// executor stopped and before the WAL delete, with the partition id. A test holds the stop
+    /// open with it. Null in production.
+    /// </summary>
+    internal Func<int, Task>? UnhostedStopGateForTesting;
+
+    /// <summary>
+    /// Test hook. Replaces the drain of <see cref="StopUnhostedPartition"/>: it receives the
+    /// partition id and the cancellation token of the bounded drain. A test returns a task that
+    /// never completes to model a starved barrier. Null in production.
+    /// </summary>
+    internal Func<int, CancellationToken, Task>? UnhostedStopDrainOverrideForTesting;
 
     /// <summary>Test-visible snapshot of the current hot-partition IDs.</summary>
     internal IEnumerable<int> HotPartitionIds => _hotPartitions.Keys;
@@ -1198,6 +1246,11 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
     /// way and is never created again.
     /// </para>
     /// <para>
+    /// A range that the map gives back to this node while the stop of the old copy still runs is
+    /// not created at once. The old stop asks the coordinator to apply the map again when it
+    /// ends, and that apply creates it (see <see cref="DeferHostingUntilStopEnds"/>).
+    /// </para>
+    /// <para>
     /// This overload is the production path: it carries the map's
     /// <see cref="RaftPartitionMap.HighestPartitionIdEver"/> into the routing table together with
     /// the ranges, so the allocator floor and the tombstones commit and publish as one unit.
@@ -1276,6 +1329,16 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
                     && !range.Replicas.Any(r => r.Endpoint == knownLeader))
                     MarkPartitionHot(range.PartitionId);
             }
+            else if (DeferHostingUntilStopEnds(range.PartitionId))
+            {
+                // The old copy of this id still drains, stops or deletes its WAL. A new copy
+                // created now would start a second executor on the same WAL rows, and the old
+                // stop would then delete the WAL under it.
+                if (Logger.IsEnabled(LogLevel.Information))
+                    Logger.LogInformation(
+                        "[{Endpoint}] Partition {PartitionId} is a replica here again, but the stop of its old copy still runs; hosting it when that stop ends",
+                        LocalEndpoint, range.PartitionId);
+            }
             else
             {
                 RaftPartition newPartition = new(
@@ -1308,13 +1371,42 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
     }
 
     /// <summary>
+    /// Decides whether the map apply must wait before it creates a partition that this node is
+    /// a replica of: true while the background stop of an earlier copy of the same id still runs.
+    /// In that case the id is recorded in <see cref="_pendingRehosts"/> and the caller creates
+    /// nothing. <see cref="HostsPartition"/> stays false for that time, so callers get the
+    /// retryable <see cref="PartitionNotHostedException"/> and the range leader sees a learner
+    /// that did not catch up yet.
+    /// <para><b>Ordering.</b> This method writes the pending entry and then reads
+    /// <see cref="_stoppingPartitions"/> again. The stop removes its entry from
+    /// <see cref="_stoppingPartitions"/> and then reads the pending entry. So at least one side
+    /// sees the other: either this method finds the stop gone and the caller creates the
+    /// partition now, or the stop finds the pending entry and asks for a new map apply. When
+    /// both happen, the extra apply finds the partition hosted and changes nothing.</para>
+    /// </summary>
+    private bool DeferHostingUntilStopEnds(int partitionId)
+    {
+        if (!_stoppingPartitions.ContainsKey(partitionId))
+            return false;
+
+        _pendingRehosts[partitionId] = 0;
+
+        if (_stoppingPartitions.ContainsKey(partitionId))
+            return true;
+
+        _pendingRehosts.TryRemove(partitionId, out _);
+        return false;
+    }
+
+    /// <summary>
     /// Stops hosting a partition that the committed map no longer gives to this node: the
     /// partition is removed from the routing dictionaries immediately (no new proposals land on
     /// it), then drained, stopped, and its WAL reclaimed in the background. Two map changes come
-    /// here, and in both no future configuration of the range can require this node's copy:
+    /// here:
     /// <list type="bullet">
     /// <item>The committed replica set no longer lists this node (the final <c>RemoveReplica</c>
-    /// commit).</item>
+    /// commit). No configuration of the range needs this copy. A later <c>AddReplica</c> can give
+    /// the range back to this node, and then the node starts a new, empty copy.</item>
     /// <item>The range is a tombstone (<see cref="RaftPartitionState.Removed"/>): a
     /// <c>RemovePartition</c> or the second phase of a merge retired it, and a tombstoned id is
     /// never used again.</item>
@@ -1322,11 +1414,26 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
     /// <para>Runs off the coordinator loop so map application never blocks on a drain. Returns
     /// at once when the node does not host the partition, so a repeated map apply does nothing.
     /// From the moment the partition leaves <see cref="partitions"/> until its WAL is deleted it
-    /// stays in <see cref="_stoppingPartitions"/>, so that <see cref="HoldsPartitionResources"/>
-    /// keeps the map apply from deleting the WAL under the drain.</para>
+    /// stays in <see cref="_stoppingPartitions"/>. That entry does two things:
+    /// <see cref="HoldsPartitionResources"/> keeps the map apply from deleting the WAL under the
+    /// drain, and <see cref="DeferHostingUntilStopEnds"/> keeps the map apply from creating a new
+    /// copy of the id on the same WAL.</para>
+    /// <para><b>Every wait has a bound</b>, so the entry cannot stay until a restart. The drain
+    /// is bounded by <see cref="UnhostedStopDrainTimeout"/>; on a timeout the stop continues,
+    /// because <see cref="RaftPartition.Stop"/> halts the executor in any case. The executor stop
+    /// does not cancel the writes that the WAL scheduler still holds for the partition, and such
+    /// a write would land after the delete. So the stop then waits, up to
+    /// <see cref="UnhostedStopWalQuiesceTimeout"/>, until the scheduler holds none. If that wait
+    /// times out, the WAL is <b>not</b> deleted: a complete old log is a state that a restart
+    /// between the stop and the delete also leaves and that a later copy restores safely, while a
+    /// delete with a write still queued leaves rows without their prefix.</para>
     /// </summary>
     private void StopUnhostedPartition(int partitionId, bool removedFromMap)
     {
+        // The map of this apply does not give the range to this node, so an earlier request to
+        // host it again is void.
+        _pendingRehosts.TryRemove(partitionId, out _);
+
         if (!partitions.TryGetValue(partitionId, out RaftPartition? partition))
             return;
 
@@ -1339,14 +1446,29 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
         {
             try
             {
-                await partition.DrainAsync(CancellationToken.None).ConfigureAwait(false);
+                await DrainUnhostedPartitionAsync(partition).ConfigureAwait(false);
                 partition.Stop();
+
+                if (UnhostedStopGateForTesting is { } gate)
+                    await gate(partitionId).ConfigureAwait(false);
+
+                string reason = removedFromMap ? "removed from the partition map" : "no longer a replica";
+
+                if (!await WaitForPartitionWalQuiescenceAsync(partitionId).ConfigureAwait(false))
+                {
+                    Logger.LogWarning(
+                        "[{Endpoint}] Stopped hosting partition {PartitionId} ({Reason}), but the WAL scheduler still held {Depth} of its writes after {TimeoutMs}ms; WAL not reclaimed",
+                        LocalEndpoint, partitionId, reason, walScheduler.GetPartitionDepth(partitionId),
+                        UnhostedStopWalQuiesceTimeout.TotalMilliseconds);
+                    return;
+                }
+
                 walAdapter.DeletePartitionWAL(partitionId);
 
                 if (Logger.IsEnabled(LogLevel.Information))
                     Logger.LogInformation(
                         "[{Endpoint}] Stopped hosting partition {PartitionId} ({Reason}); WAL reclaimed",
-                        LocalEndpoint, partitionId, removedFromMap ? "removed from the partition map" : "no longer a replica");
+                        LocalEndpoint, partitionId, reason);
             }
             catch (Exception ex)
             {
@@ -1356,10 +1478,77 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
             }
             finally
             {
+                // Order matters: the stopping entry leaves first, then the pending entry is read.
+                // See DeferHostingUntilStopEnds.
                 _stoppingPartitions.TryRemove(new KeyValuePair<int, RaftPartition>(partitionId, partition));
+
+                // The map gave the range back to this node while this stop ran. The new copy is
+                // not created here: the node can be out of the range again by now, and partitions
+                // are created on the coordinator loop only. The coordinator applies the committed
+                // map of that moment. After its own stop the coordinator drops the request, and a
+                // restart hosts the range from the restored map.
+                if (_pendingRehosts.TryRemove(partitionId, out _))
+                    systemCoordinator.Send(new(System.RaftSystemRequestType.ReapplyPartitionMap));
             }
         }), Logger, "StopUnhostedPartition");
     }
+
+    /// <summary>
+    /// Drains a partition that <see cref="StopUnhostedPartition"/> took out of the routing
+    /// dictionaries, for at most <see cref="UnhostedStopDrainTimeout"/>. A timeout is logged and
+    /// is not an error: the caller stops the executor next, and that abandons only the work that
+    /// was still queued, as a shutdown does. The bound is measured on the configured tick source,
+    /// so under a simulation it expires in simulated time only.
+    /// </summary>
+    private async Task DrainUnhostedPartitionAsync(RaftPartition partition)
+    {
+        using CancellationTokenSource drainCts = new();
+
+        Task drain = UnhostedStopDrainOverrideForTesting is { } drainOverride
+            ? drainOverride(partition.PartitionId, drainCts.Token)
+            : partition.DrainAsync(drainCts.Token);
+
+        try
+        {
+            await configuration.TickSource.WaitAsync(drain, UnhostedStopDrainTimeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // Releases the barrier's reply registration; the barrier itself dies with the executor.
+            await drainCts.CancelAsync().ConfigureAwait(false);
+
+            Logger.LogWarning(
+                "[{Endpoint}] StopUnhostedPartition: partition {PartitionId}: drain barrier exceeded {TimeoutMs}ms (executor busy); proceeding to stop",
+                LocalEndpoint, partition.PartitionId, UnhostedStopDrainTimeout.TotalMilliseconds);
+        }
+    }
+
+    /// <summary>
+    /// Waits until the WAL scheduler holds no queued or in-flight write of
+    /// <paramref name="partitionId"/>, for at most <see cref="UnhostedStopWalQuiesceTimeout"/>.
+    /// Returns false on a timeout. Call it only after the executor of the partition stopped:
+    /// from then on nothing queues a write for the id, so a depth of zero is final.
+    /// <para>The drain barrier does not give this guarantee. It completes when the executor
+    /// queues are empty, and a write that the executor handed to the scheduler is in neither
+    /// queue.</para>
+    /// </summary>
+    private async Task<bool> WaitForPartitionWalQuiescenceAsync(int partitionId)
+    {
+        Kommander.Time.IMonotonicTickSource tickSource = configuration.TickSource;
+        long start = tickSource.GetTimestamp();
+
+        while (walScheduler.GetPartitionDepth(partitionId) > 0)
+        {
+            if (tickSource.GetElapsedTime(start, tickSource.GetTimestamp()) >= UnhostedStopWalQuiesceTimeout)
+                return false;
+
+            await tickSource.DelayAsync(UnhostedStopWalQuiescePoll).ConfigureAwait(false);
+        }
+
+        return true;
+    }
+
+    private static readonly TimeSpan UnhostedStopWalQuiescePoll = TimeSpan.FromMilliseconds(10);
 
     /// <summary>
     /// True when this node still holds a running executor for <paramref name="partitionId"/>:

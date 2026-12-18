@@ -156,5 +156,16 @@ public enum RaftSystemRequestType
     /// as a new dispatch, so it reads the installed state and the stale-base fence is re-armed for
     /// it. Ignored when this node is no longer the P0 leader by then.
     /// </summary>
-    RetryInitialPartitions
+    RetryInitialPartitions,
+
+    /// <summary>
+    /// Applies the committed partition map to the local node again, without a new committed
+    /// entry. Sent by <c>RaftManager.StopUnhostedPartition</c> when the background stop of a
+    /// partition ends and the map gave the range back to this node in the meantime: the map apply
+    /// of that moment did not create the new copy, because the old copy still held the WAL.
+    /// <para>The handler reads the map that is installed when it runs, not the map of the moment
+    /// of the request. So a node that left the range again does not host it. Valid on every
+    /// node; it does no crash-recovery work and proposes nothing.</para>
+    /// </summary>
+    ReapplyPartitionMap
 }

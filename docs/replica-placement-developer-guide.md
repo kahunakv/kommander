@@ -169,6 +169,24 @@ whether it is in the replica set.
 The reclaim is safe. A node can leave a replica set only through the final step of the two-commit
 removal (next section), and no configuration after that commit can need this node's copy.
 
+**A range that comes back during the stop.** A later map can list the node as a replica again
+before the background stop of the old copy ends (the placement rebalancer or an operator adds the
+node back). The node does not materialize the new copy at that moment. The old copy still holds
+the WAL of the range and deletes it at the end of its stop, so a new copy would restore from rows
+that are about to disappear. The node waits for the old stop, then applies the committed map again
+and materializes the copy if the map of that moment still lists it. For that time
+`HostsPartition` is false and the per-partition APIs throw the retryable
+`PartitionNotHostedException`. The range leader sees a learner that did not catch up yet.
+
+The stop has two bounded waits, so a node cannot hold a range in this state until a restart:
+
+- The drain waits 3 seconds at most. Higher-priority work can starve the drain barrier, and the
+  stop of the executor that follows abandons only work that was still queued.
+- The stop then waits until the WAL scheduler holds no write of the range, 30 seconds at most,
+  and only then deletes the WAL. If a stalled device keeps a write queued for longer, the node
+  logs a warning and keeps the WAL. A complete old log is safe for a later copy to restore. A
+  delete with a write still queued is not, because that write lands after the delete.
+
 Key routing and map queries read a snapshot of the **committed map**, and a node can route a key to
 a range that it does not host.
 

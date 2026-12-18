@@ -428,4 +428,141 @@ public sealed class TestReplicaMoveCluster
                 await n.LeaveCluster(true, CancellationToken.None);
         }
     }
+
+    // ── Replica re-added while the stop of its old copy still runs ───────────
+
+    /// <summary>
+    /// A node leaves the replica set of a range and is added back before the background stop of
+    /// its old copy ends (the stop is held open before its WAL delete). While the stop runs, the
+    /// node does not host the range and holds no second copy of it: a second copy would start an
+    /// executor on the WAL that the old stop then deletes. When the stop ends, the node hosts a
+    /// new copy, catches up to the writes that committed in the meantime, is promoted to a voter,
+    /// and applies a later write.
+    /// </summary>
+    [Fact]
+    public async Task ReplicaReAdded_WhileTheOldStopRuns_IsHostedAfterTheStopAndCatchesUp()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (RaftManager[] nodes, InMemoryCommunication comm) = await AssemblePlacedCluster(basePort: 8370, ct);
+
+        TaskCompletionSource stopAtGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource openGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        try
+        {
+            (int partitionId, RaftManager joiner) = FindNonHostedPair(nodes);
+
+            DeliveryLog delivery = new();
+            foreach (RaftManager n in nodes)
+                delivery.Attach(n);
+
+            RaftManager initialLeader = await LeaderOf(nodes, partitionId, ct);
+            RaftReplicationResult firstWrite = await initialLeader.ReplicateLogs(
+                partitionId, "readd-write", "readd-1"u8.ToArray(), cancellationToken: ct);
+            Assert.True(firstWrite.Success, $"Seed write failed: {firstWrite.Status}");
+
+            // Three voters, so that the range keeps a quorum of two while the victim is out.
+            RaftPartitionLifecycleResult added = await (await P0Leader(nodes, ct)).AddReplicaAsync(
+                partitionId, joiner.LocalEndpoint, NodeIdOf(joiner), ct);
+            Assert.True(added.Success, $"AddReplica failed: {added.Status}");
+
+            await WaitForCondition(
+                () => joiner.HostsPartition(partitionId) &&
+                      joiner.WalAdapter.GetMaxLog(partitionId) >= firstWrite.LogIndex,
+                ct, timeoutMs: 20_000);
+
+            RaftPartitionLifecycleResult promoted = await (await P0Leader(nodes, ct)).PromoteReplicaAsync(
+                partitionId, joiner.LocalEndpoint, NodeIdOf(joiner), ct);
+            Assert.True(promoted.Success, $"PromoteReplica failed: {promoted.Status}");
+
+            await WaitForCondition(
+                () => nodes.All(n => n.GetPartitionReplicas(partitionId)
+                    .Count(r => r.Role == RaftReplicaRole.Voter) == 3),
+                ct, timeoutMs: 20_000);
+
+            RaftManager coordinator = await P0Leader(nodes, ct);
+            RaftManager rangeLeader = await LeaderOf(nodes, partitionId, ct);
+            RaftReplica victimReplica = nodes[0].GetPartitionReplicas(partitionId).First(r =>
+                r.Role == RaftReplicaRole.Voter &&
+                r.Endpoint != rangeLeader.LocalEndpoint &&
+                r.Endpoint != coordinator.LocalEndpoint);
+            RaftManager victim = nodes.First(n => n.LocalEndpoint == victimReplica.Endpoint);
+
+            // Holds the stop of the old copy open: its executor is stopped, its WAL is not deleted yet.
+            victim.UnhostedStopGateForTesting = id =>
+            {
+                if (id != partitionId)
+                    return Task.CompletedTask;
+
+                stopAtGate.TrySetResult();
+                return openGate.Task;
+            };
+
+            RaftPartitionLifecycleResult removed = await coordinator.RemoveReplicaAsync(
+                partitionId, victim.LocalEndpoint, NodeIdOf(victim), ct);
+            Assert.True(removed.Success, $"RemoveReplica failed: {removed.Status}");
+
+            await stopAtGate.Task.WaitAsync(TestTimeouts.Scale(TimeSpan.FromSeconds(20)), ct);
+            Assert.False(victim.HostsPartition(partitionId));
+            Assert.True(victim.HoldsPartitionResources(partitionId));
+
+            // The node is added back while its old stop still holds the WAL.
+            RaftPartitionLifecycleResult reAdded = await (await P0Leader(nodes, ct)).AddReplicaAsync(
+                partitionId, victim.LocalEndpoint, NodeIdOf(victim), ct);
+            Assert.True(reAdded.Success, $"Re-add replica failed: {reAdded.Status}");
+
+            // The victim applied the map that lists it again. The drain makes sure that the apply
+            // finished, so the checks below read its result and not a moment before it.
+            await WaitForCondition(
+                () => victim.GetPartitionReplicas(partitionId).Any(r => r.Endpoint == victim.LocalEndpoint),
+                ct, timeoutMs: 20_000);
+            await victim.SystemCoordinator.DrainAsync().WaitAsync(TestTimeouts.Scale(TimeSpan.FromSeconds(10)), ct);
+
+            Assert.False(victim.HostsPartition(partitionId));
+            Assert.False(victim.Partitions.ContainsKey(partitionId));
+            Assert.True(victim.HoldsPartitionResources(partitionId));
+
+            // The range commits on its two voters while the victim is not hosted.
+            RaftManager survivingLeader = await LeaderOf(nodes, partitionId, ct);
+            RaftReplicationResult secondWrite = await survivingLeader.ReplicateLogs(
+                partitionId, "readd-write", "readd-2"u8.ToArray(), cancellationToken: ct);
+            Assert.True(secondWrite.Success, $"Write during the held stop failed: {secondWrite.Status}");
+
+            // Still no second copy, and the WAL of the old copy is still there: nothing deleted it.
+            Assert.False(victim.HostsPartition(partitionId));
+            Assert.True(victim.WalAdapter.GetMaxLog(partitionId) >= firstWrite.LogIndex);
+
+            openGate.TrySetResult();
+
+            // The stop ends, the node hosts a new copy, and the copy catches up.
+            await WaitForCondition(() => victim.HostsPartition(partitionId), ct, timeoutMs: 20_000);
+            await WaitForCondition(
+                () => victim.WalAdapter.GetMaxLog(partitionId) >= secondWrite.LogIndex, ct, timeoutMs: 20_000);
+
+            RaftPartitionLifecycleResult rePromoted = await (await P0Leader(nodes, ct)).PromoteReplicaAsync(
+                partitionId, victim.LocalEndpoint, NodeIdOf(victim), ct);
+            Assert.True(rePromoted.Success, $"Promote of the re-added replica failed: {rePromoted.Status}");
+
+            await WaitForCondition(
+                () => nodes.All(n => n.GetPartitionReplicas(partitionId)
+                    .Any(r => r.Endpoint == victim.LocalEndpoint && r.Role == RaftReplicaRole.Voter)),
+                ct, timeoutMs: 20_000);
+
+            RaftManager finalLeader = await LeaderOf(nodes, partitionId, ct);
+            RaftReplicationResult thirdWrite = await finalLeader.ReplicateLogs(
+                partitionId, "readd-write", "readd-3"u8.ToArray(), cancellationToken: ct);
+            Assert.True(thirdWrite.Success, $"Write after the re-host failed: {thirdWrite.Status}");
+
+            await WaitForCondition(() => delivery.DistinctEndpoints(partitionId, "readd-3") == 3, ct, timeoutMs: 20_000);
+            await WaitForCondition(
+                () => victim.WalAdapter.GetMaxLog(partitionId) >= thirdWrite.LogIndex, ct, timeoutMs: 20_000);
+        }
+        finally
+        {
+            openGate.TrySetResult();
+            comm.HealAll();
+            foreach (RaftManager n in nodes)
+                await n.LeaveCluster(true, CancellationToken.None);
+        }
+    }
 }

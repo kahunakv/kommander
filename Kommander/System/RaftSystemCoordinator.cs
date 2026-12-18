@@ -461,6 +461,13 @@ internal sealed class RaftSystemCoordinator : IDisposable
                     await _partitionMap.TrySetInitialPartitions(cancellationToken).ConfigureAwait(false);
                 break;
 
+            case RaftSystemRequestType.ReapplyPartitionMap:
+                // The loop installed every committed delivery before this dispatch, so this
+                // applies the newest committed map. No crash recovery: this is not a leadership
+                // or restore event.
+                _partitionMap.InitializePartitions(crashRecovery: false);
+                break;
+
             case RaftSystemRequestType.SplitPartition:
                 await _splitMerge.TrySplitPartition(message.PartitionId, message.SplitPlan, message.Completion, cancellationToken).ConfigureAwait(false);
                 break;
