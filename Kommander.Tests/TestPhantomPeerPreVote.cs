@@ -102,8 +102,10 @@ public sealed class TestPhantomPeerPreVote
     ///   <item><see cref="AppendLogs"/> calls <c>manager.CompleteAppendLogs</c> to ACK log entries
     ///   so that the leader can reach commit quorum for the initial partition-map proposal.</item>
     /// </list>
+    /// Internal, not private: <see cref="TestPlaceholderVoterLeave"/> builds the same standalone
+    /// topology and needs witnesses that answer the same way.
     /// </summary>
-    private sealed class FixedWitnessCommunication : ICommunication
+    internal sealed class FixedWitnessCommunication : ICommunication
     {
         private static readonly Task<HandshakeResponse> s_handshake = Task.FromResult(new HandshakeResponse());
         private static readonly Task<RequestVotesResponse> s_requestVotes = Task.FromResult(new RequestVotesResponse());

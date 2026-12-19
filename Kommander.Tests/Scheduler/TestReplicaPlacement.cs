@@ -500,6 +500,40 @@ public sealed class TestReplicaPlacement
         }
     }
 
+    /// <summary>
+    /// The placement pass takes its candidates from the roster voters, so a placeholder voter
+    /// (<see cref="RaftConfiguration.PlaceholderVoters"/>) can be in a replica set. It holds no
+    /// data, so it does not count as a remaining voter replica: the only real replica stays.
+    /// </summary>
+    [Fact]
+    public async Task RemoveReplica_OnlyPlaceholderVotersRemain_RejectedInsufficientVoters()
+    {
+        RaftManager manager = Build();
+        using (manager)
+        {
+            manager.Configuration.PlaceholderVoters = ["w1:0", "w2:0"];
+
+            AcceptReplication(manager);
+            manager.SystemCoordinator.Send(MakeConfigReplicated(
+                PlacedRange(1, 1, Replica(Local), Replica("w1:0"), Replica("w2:0"))));
+            await WaitForIdleAsync(manager);
+
+            (RaftOperationStatus status, _) =
+                await SendReplicaChange(manager, RaftSystemRequestType.RemoveReplica, 1, Local);
+
+            Assert.Equal(RaftOperationStatus.InsufficientVoters, status);
+            Assert.Equal(RaftReplicaRole.Voter,
+                Assert.Single(MapEntry(manager, 1).Replicas, r => r.Endpoint == Local).Role);
+
+            // A placeholder replica is not protected: the real replica remains without it.
+            (RaftOperationStatus placeholderStatus, _) =
+                await SendReplicaChange(manager, RaftSystemRequestType.RemoveReplica, 1, "w1:0");
+
+            Assert.Equal(RaftOperationStatus.Success, placeholderStatus);
+            Assert.DoesNotContain(MapEntry(manager, 1).Replicas, r => r.Endpoint == "w1:0");
+        }
+    }
+
     [Fact]
     public async Task RemoveReplica_AbsentEndpoint_IdempotentSuccess()
     {

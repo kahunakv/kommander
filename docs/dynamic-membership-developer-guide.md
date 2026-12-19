@@ -363,6 +363,44 @@ the drain.
 A removal that would leave zero voters returns `InsufficientVoters`, a terminal status that must not be
 retried. A removal from 2 voters to 1 is allowed.
 
+### Placeholder voters
+
+A host can put voters in the roster that hold no data and never lead. A standalone node does this with two
+in-process witnesses. The witnesses grant votes and acknowledge appends, so the one real node can elect
+itself, but they store nothing.
+
+The roster holds only an endpoint and a role, so Kommander cannot tell a placeholder from a real voter. The
+host must declare them:
+
+```csharp
+RaftConfiguration config = new()
+{
+    // ...
+    PlaceholderVoters = ["embedded-witness-1:0", "embedded-witness-2:0"],
+};
+```
+
+The removal checks then count only the voters outside the set. These requests return `InsufficientVoters`
+when no such voter remains:
+
+- `RemoveMember` of a voter.
+- The `Voter → Leaving` transition that starts a drain.
+- The removal of a voter replica from a range.
+
+`RequestLeaveAsync` returns `RefusedInsufficientVoters` with nothing committed, and the node continues to
+serve. `LeaveCluster` skips its removal round trip, as it does on a single-voter roster.
+
+Vote majorities and commit quorums do not change. They still count the placeholders.
+
+Without the declaration, a leave request on the only real node commits. The node is then out of its own
+roster, no node can lead, and a restart restores the same roster. The checks run on the P0 leader, so all
+nodes of a cluster must declare the same set. `Validate` refuses a null collection, a blank entry, and the
+local endpoint.
+
+The declaration prevents new cases only. A node that already committed its own removal from such a roster
+cannot be recovered through Raft: it does not re-admit itself, because it left by request, and Kommander has
+no command that rewrites a committed roster. The data of the node stays on disk.
+
 ### Leaving (crash → automatic eviction)
 
 If a node dies and does not call `LeaveCluster`, SWIM marks it `Suspect` and then `Dead`. After
@@ -442,6 +480,12 @@ An evicted member rejoins as a Learner and votes again after it catches up on al
 three-voter cluster, eviction has no benefit and costs fault tolerance during that window. Eviction helps on
 clusters with spare nodes, where the placement pass re-replicates the ranges of the evicted member. While
 evicted members are out, the P0 leader logs a `Warning` once a minute.
+
+### Removal checks
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `PlaceholderVoters` | empty | Endpoints that are roster voters but hold no data and never lead. The removal checks do not count them as remaining voters. See [Placeholder voters](#placeholder-voters). |
 
 ---
 
@@ -572,7 +616,7 @@ transport must also carry the typed reply, `SnapshotResponse.Outcome` (`Snapshot
 | Healthy nodes get evicted | `SuspicionTimeout` or `PingTimeout` too short for network latency; or nodes are unreachable | Increase `SuspicionTimeout`; check connectivity; set `PingInterval = Zero` to disable |
 | `LeaveCluster` doesn't shrink the roster | The node couldn't reach the P0 leader, or the removal would leave zero voters (`InsufficientVoters`) | `CommitGracefulLeaveAsync`, `TryRemoveMember`; connectivity to the P0 leader |
 | Roster versions differ between nodes | A node does not receive replication or gossip | `UpdateNodes`, `ApplyGossipRoster` |
-| `RemoveMember` returns `InsufficientVoters` | Removal would leave zero voters | By design. Don't retry. |
+| `RemoveMember` returns `InsufficientVoters` | Removal would leave zero voters, or only voters in `PlaceholderVoters` | By design. Don't retry. |
 | Commit stalls right after a node is added | Learner counted toward quorum, which is a bug | Voter tallies in `Kommander/Consensus/`; invariant 1 |
 
 ---

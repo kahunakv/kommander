@@ -210,6 +210,30 @@ internal sealed class ClusterLeaveService : IDisposable
     }
 
     /// <summary>
+    /// True when <paramref name="roster"/> has a <c>Voter</c> other than this node that holds data.
+    /// <para>
+    /// Members in <see cref="RaftConfiguration.PlaceholderVoters"/> do not count: they vote and
+    /// acknowledge appends but store nothing and never lead, so a roster that keeps only them
+    /// after this node leaves cannot serve its data again. This is the local form of the check
+    /// that the system-partition leader enforces in <c>TryRemoveMember</c> and
+    /// <c>TrySetMemberRole</c>; the two must agree, or the local fast path would promise a removal
+    /// that the leader then refuses.
+    /// </para>
+    /// </summary>
+    private bool HasOtherDataVoter(ClusterMembership roster)
+    {
+        foreach (ClusterMember m in roster.Members)
+        {
+            if (m.Role == ClusterMemberRole.Voter &&
+                !string.Equals(m.Endpoint, localEndpoint, StringComparison.Ordinal) &&
+                !configuration.IsPlaceholderVoter(m.Endpoint))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// True once this node has begun leaving; suppresses campaigning on every partition.
     /// Not sticky across a refused attempt — see the type summary.
     /// </summary>
@@ -662,8 +686,9 @@ internal sealed class ClusterLeaveService : IDisposable
     /// <see cref="ClusterMemberRole.Leaving"/> and elections are suppressed; this is not a
     /// committed roster change), and the node tears down whether or not the removal committed.
     /// If the cluster has no committed roster (pre-seed transient or test teardown path), or if
-    /// the roster contains no other <c>Voter</c> peer, the round-trip is skipped and the node
-    /// stops immediately (single-voter short-circuit — no 10 s spin).
+    /// the roster contains no other <c>Voter</c> peer that holds data (see
+    /// <see cref="HasOtherDataVoter"/>), the round-trip is skipped and the node stops immediately
+    /// (single-voter short-circuit — no 10 s spin).
     /// </para>
     /// </summary>
     /// <param name="dispose">If true, also disposes the manager</param>
@@ -683,10 +708,10 @@ internal sealed class ClusterLeaveService : IDisposable
         // at the consensus level.
         // Short-circuit: a single-voter roster (embedded/standalone) has no quorum peer to
         // commit the removal — skipping saves the 10 s deadline spin on every dispose.
+        // Placeholder voters do not count: the leader refuses a removal that leaves only them,
+        // so the round trip would end in that refusal.
         ClusterMembership roster = getCoordinator().GetMembership();
-        bool hasOtherVoter = roster.Members.Any(m =>
-            m.Role == ClusterMemberRole.Voter &&
-            !string.Equals(m.Endpoint, localEndpoint, StringComparison.Ordinal));
+        bool hasOtherVoter = HasOtherDataVoter(roster);
 
         if (roster.MembershipVersion > 0 && clusterHandler.Joined && hasOtherVoter)
         {
@@ -902,8 +927,7 @@ internal sealed class ClusterLeaveService : IDisposable
             if (roster.Members.Any(m => m.Role == ClusterMemberRole.Leaving))
                 return new(LeaveClusterOutcome.RefusedDrainInProgress, roster.MembershipVersion);
 
-            if (!roster.Members.Any(m => m.Role == ClusterMemberRole.Voter &&
-                                         !string.Equals(m.Endpoint, localEndpoint, StringComparison.Ordinal)))
+            if (!HasOtherDataVoter(roster))
                 return new(LeaveClusterOutcome.RefusedInsufficientVoters, roster.MembershipVersion);
 
             (RaftOperationStatus status, long leavingVersion) = await CommitRoleTransitionAsync(ClusterMemberRole.Leaving, cancellationToken).ConfigureAwait(false);

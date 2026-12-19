@@ -383,6 +383,58 @@ public class RaftConfiguration
         new Dictionary<string, string>(StringComparer.Ordinal);
 
     /// <summary>
+    /// Endpoints that are <c>Voter</c> members of the committed roster but hold no data and never
+    /// lead. Empty by default. Example: a standalone node whose other two voters are in-process
+    /// witnesses that grant votes and acknowledge appends, so that the one real node can elect
+    /// itself, but that store nothing.
+    ///
+    /// <para><b>Why the host must declare them.</b> The roster carries only an endpoint and a role,
+    /// so a placeholder looks like any other voter. Every check that asks "does a voter remain
+    /// after this removal" then counts it, and the removal of the only real node commits. That node
+    /// is then out of its own roster with no node left that can lead, and a restart restores the
+    /// same roster. The data stays on disk and nothing can serve it.</para>
+    ///
+    /// <para><b>What changes.</b> Only the removal checks. A member removal, a
+    /// <c>Voter -&gt; Leaving</c> transition, or a replica removal that leaves no voter outside
+    /// this set is refused with <see cref="Data.RaftOperationStatus.InsufficientVoters"/>, and
+    /// <see cref="IRaft.RequestLeaveAsync"/> returns
+    /// <see cref="Data.LeaveClusterOutcome.RefusedInsufficientVoters"/> with nothing committed.
+    /// <see cref="IRaft.LeaveCluster"/> skips its removal round trip when every other voter is in
+    /// the set, as it does for a single-voter roster.</para>
+    ///
+    /// <para><b>What does not change.</b> Vote majorities and commit quorums still count these
+    /// endpoints. A standalone node needs them to elect itself and to commit.</para>
+    ///
+    /// <para>Endpoints are compared ordinally, in the <c>host:port</c> form the roster stores.
+    /// <see cref="Validate"/> refuses a null collection, a blank entry, and the local endpoint: a
+    /// node that declares itself a placeholder would not count itself as a holder of data. The
+    /// checks run at the system-partition leader, so every node of a cluster must declare the same
+    /// set.</para>
+    /// </summary>
+    public IReadOnlyCollection<string> PlaceholderVoters { get; set; } = [];
+
+    /// <summary>
+    /// True when <paramref name="endpoint"/> is in <see cref="PlaceholderVoters"/>. The removal
+    /// checks use this to count only the voters that hold data. Ordinal comparison, whatever
+    /// collection type the host supplied, because the roster compares endpoints ordinally.
+    /// </summary>
+    internal bool IsPlaceholderVoter(string endpoint)
+    {
+        IReadOnlyCollection<string>? placeholders = PlaceholderVoters;
+
+        if (placeholders is null || placeholders.Count == 0)
+            return false;
+
+        foreach (string placeholder in placeholders)
+        {
+            if (string.Equals(placeholder, endpoint, StringComparison.Ordinal))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Warning threshold (milliseconds) for the per-partition state-machine executor.
     /// If processing a single operation takes longer than this value, a warning is
     /// emitted to the logger to help identify scheduling hot spots.
@@ -2478,6 +2530,28 @@ public class RaftConfiguration
                 throw new RaftException(
                     $"[Kommander] IntendedFenceDeviations['{mark.Key}'] has no reason. The startup log prints " +
                     "the reason in place of a warning, so it must say why this fence is off.");
+        }
+
+        // A wrong placeholder set fails silently in the other direction: the removal checks would
+        // skip a voter that holds data, or count nothing at all for this node.
+        if (PlaceholderVoters is null)
+            throw new RaftException(
+                "[Kommander] PlaceholderVoters must not be null. Leave it empty when every roster " +
+                "voter holds data.");
+
+        string localEndpoint = string.Concat(Host, ":", Port);
+
+        foreach (string placeholder in PlaceholderVoters)
+        {
+            if (string.IsNullOrWhiteSpace(placeholder))
+                throw new RaftException(
+                    "[Kommander] PlaceholderVoters has a blank entry. Each entry must be the " +
+                    "endpoint of a roster voter that holds no data, in host:port form.");
+
+            if (string.Equals(placeholder, localEndpoint, StringComparison.Ordinal))
+                throw new RaftException(
+                    $"[Kommander] PlaceholderVoters names the local endpoint '{localEndpoint}'. A " +
+                    "placeholder holds no data and never leads, so a node cannot declare itself one.");
         }
 
         // PartitionExecutorPoolSize: no throw needed — the RaftExecutorPool constructor

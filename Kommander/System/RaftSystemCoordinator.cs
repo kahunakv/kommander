@@ -1862,6 +1862,30 @@ internal sealed class RaftSystemCoordinator : IDisposable
     }
 
     /// <summary>
+    /// The number of committed <c>Voter</c> members, other than <paramref name="endpoint"/>, that
+    /// hold data. This is the count the removal checks compare against 1.
+    /// <para>
+    /// Members in <see cref="RaftConfiguration.PlaceholderVoters"/> are left out. They vote and
+    /// acknowledge appends, so they still count in every majority, but they store nothing and
+    /// never lead. A roster that keeps only such voters cannot serve its data again, and a restart
+    /// restores the same roster. With the set empty this is the plain count of the other voters.
+    /// </para>
+    /// </summary>
+    private int CountRemainingDataVoters(string endpoint)
+    {
+        RaftConfiguration configuration = manager.Configuration;
+        int remaining = 0;
+
+        foreach (ClusterMember m in _cachedMembership.Members)
+        {
+            if (m.Role == ClusterMemberRole.Voter && m.Endpoint != endpoint && !configuration.IsPlaceholderVoter(m.Endpoint))
+                remaining++;
+        }
+
+        return remaining;
+    }
+
+    /// <summary>
     /// Commits a roster role transition for the decommission drain:
     /// <c>Voter → Leaving</c> starts a drain, <c>Leaving → Voter</c> rolls one back.
     /// <para>
@@ -1928,11 +1952,12 @@ internal sealed class RaftSystemCoordinator : IDisposable
                 }
 
                 // Mirror TryRemoveMember's quorum-safety precondition: the voter set shrinks at
-                // this commit point, so refuse a transition that would leave zero voters.
-                int remainingVoters = _cachedMembership.Members.Count(m => m.Role == ClusterMemberRole.Voter && m.Endpoint != endpoint);
+                // this commit point, so refuse a transition that would leave zero voters that
+                // hold data (see CountRemainingDataVoters).
+                int remainingVoters = CountRemainingDataVoters(endpoint);
                 if (remainingVoters < 1)
                 {
-                    logger.LogError("TrySetMemberRole: Refusing to drain {Endpoint} — would leave {Remaining} voter(s)", endpoint, remainingVoters);
+                    logger.LogError("TrySetMemberRole: Refusing to drain {Endpoint} — would leave {Remaining} voter(s) that hold data", endpoint, remainingVoters);
                     completion?.TrySetResult((RaftOperationStatus.InsufficientVoters, 0));
                     return;
                 }
@@ -2015,18 +2040,19 @@ internal sealed class RaftSystemCoordinator : IDisposable
             return;
         }
 
-        // Quorum-safety precondition: at least 1 voter must remain after removal so the
-        // cluster can still commit entries (single-node commit is supported — see commit 3fe6cae).
+        // Quorum-safety precondition: at least 1 voter that holds data must remain after removal
+        // so the cluster can still commit entries (single-node commit is supported — see commit
+        // 3fe6cae). Placeholder voters do not count (see CountRemainingDataVoters).
         // We do NOT gate non-Voter (Learner/Leaving) removals — those don't affect quorum.
         if (member.Role == ClusterMemberRole.Voter)
         {
-            int remainingVoters = _cachedMembership.Members.Count(m => m.Role == ClusterMemberRole.Voter && m.Endpoint != endpoint);
+            int remainingVoters = CountRemainingDataVoters(endpoint);
             if (remainingVoters < 1)
             {
-                // Would leave zero voters: cluster becomes permanently unavailable.
+                // Would leave zero voters that hold data: cluster becomes permanently unavailable.
                 // Return InsufficientVoters so the caller gives up immediately rather than
                 // retrying — this is a permanent condition, not a transient one.
-                logger.LogError("TryRemoveMember: Refusing to remove {Endpoint} — would leave {Remaining} voter(s), making the cluster unavailable",
+                logger.LogError("TryRemoveMember: Refusing to remove {Endpoint} — would leave {Remaining} voter(s) that hold data, making the cluster unavailable",
                     endpoint, remainingVoters);
                 completion?.TrySetResult((RaftOperationStatus.InsufficientVoters, 0));
                 return;

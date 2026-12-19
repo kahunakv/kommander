@@ -553,7 +553,9 @@ RaftConfiguration config = new()
    set says it is a `Voter` of that range, which prevents a non-voter from counting itself.
 
 3. **Never below one voter.** Removal of the last voter replica of a range is refused
-   (`InsufficientVoters`). The range would be permanently uncommittable.
+   (`InsufficientVoters`). The range would be permanently uncommittable. A replica on an endpoint
+   in `RaftConfiguration.PlaceholderVoters` does not count as a remaining voter, because it holds
+   no data.
 
 4. **WAL reclaim only on committed absence.** A node deletes a range's WAL when the committed map
    no longer lists it as a replica, or the range itself is removed. A transient condition does not

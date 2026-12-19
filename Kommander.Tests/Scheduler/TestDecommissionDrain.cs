@@ -146,6 +146,22 @@ public sealed class TestDecommissionDrain
         return await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    private static async Task<(RaftOperationStatus Status, long Version)> SendRemoveMember(
+        RaftManager manager, string endpoint)
+    {
+        TaskCompletionSource<(RaftOperationStatus Status, long Generation)> tcs =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        manager.SystemCoordinator.Send(new RaftSystemRequest(
+            RaftSystemRequestType.RemoveMember,
+            endpoint,
+            0,
+            manager.SystemCoordinator.GetMembership().MembershipVersion,
+            tcs));
+
+        return await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
     private static ClusterMemberRole RoleOf(RaftManager manager, string endpoint) =>
         Assert.Single(manager.SystemCoordinator.GetMembership().Members, m => m.Endpoint == endpoint).Role;
 
@@ -244,6 +260,92 @@ public sealed class TestDecommissionDrain
             (RaftOperationStatus status, _) = await SendSetRole(manager, Local, ClusterMemberRole.Leaving);
             Assert.Equal(RaftOperationStatus.InsufficientVoters, status);
             Assert.Equal(ClusterMemberRole.Voter, RoleOf(manager, Local));
+        }
+    }
+
+    /// <summary>
+    /// A roster whose other voters are placeholders (they vote and acknowledge, but hold no data
+    /// and never lead). Declared in <see cref="RaftConfiguration.PlaceholderVoters"/>, they do not
+    /// count as remaining voters, so the drain and the removal of the only real voter are refused.
+    /// Not declared, the same roster accepts both: the roster alone cannot tell them apart, and
+    /// behavior with the set empty must not change.
+    /// </summary>
+    [Theory]
+    [InlineData(true, RaftOperationStatus.InsufficientVoters)]
+    [InlineData(false, RaftOperationStatus.Success)]
+    public async Task SetMemberRole_OnlyPlaceholderVotersRemain_RefusedOnlyWhenDeclared(
+        bool declared, RaftOperationStatus expected)
+    {
+        RaftManager manager = Build();
+        using (manager)
+        {
+            if (declared)
+                manager.Configuration.PlaceholderVoters = ["w1:0", "w2:0"];
+
+            AcceptReplication(manager);
+            manager.SystemCoordinator.Send(MakeMembersReplicated(
+                (Local, ClusterMemberRole.Voter), ("w1:0", ClusterMemberRole.Voter), ("w2:0", ClusterMemberRole.Voter)));
+            await WaitForIdleAsync(manager);
+
+            (RaftOperationStatus status, _) = await SendSetRole(manager, Local, ClusterMemberRole.Leaving);
+
+            Assert.Equal(expected, status);
+            Assert.Equal(declared ? ClusterMemberRole.Voter : ClusterMemberRole.Leaving, RoleOf(manager, Local));
+            Assert.Equal(declared ? 1L : 2L, manager.SystemCoordinator.GetMembership().MembershipVersion);
+        }
+    }
+
+    [Theory]
+    [InlineData(true, RaftOperationStatus.InsufficientVoters)]
+    [InlineData(false, RaftOperationStatus.Success)]
+    public async Task RemoveMember_OnlyPlaceholderVotersRemain_RefusedOnlyWhenDeclared(
+        bool declared, RaftOperationStatus expected)
+    {
+        RaftManager manager = Build();
+        using (manager)
+        {
+            if (declared)
+                manager.Configuration.PlaceholderVoters = ["w1:0", "w2:0"];
+
+            AcceptReplication(manager);
+            manager.SystemCoordinator.Send(MakeMembersReplicated(
+                (Local, ClusterMemberRole.Voter), ("w1:0", ClusterMemberRole.Voter), ("w2:0", ClusterMemberRole.Voter)));
+            await WaitForIdleAsync(manager);
+
+            (RaftOperationStatus status, _) = await SendRemoveMember(manager, Local);
+
+            Assert.Equal(expected, status);
+
+            ClusterMembership roster = manager.SystemCoordinator.GetMembership();
+            Assert.Equal(declared, roster.Members.Any(m => m.Endpoint == Local));
+            Assert.Equal(declared ? 1L : 2L, roster.MembershipVersion);
+        }
+    }
+
+    /// <summary>
+    /// The rule protects the voters that hold data, not the placeholders: with a real voter left,
+    /// a placeholder can be removed, and so can one of two real voters.
+    /// </summary>
+    [Theory]
+    [InlineData("w1:0")]
+    [InlineData("b:1")]
+    public async Task RemoveMember_ARealVoterRemains_AcceptedWithPlaceholdersDeclared(string removed)
+    {
+        RaftManager manager = Build();
+        using (manager)
+        {
+            manager.Configuration.PlaceholderVoters = ["w1:0", "w2:0"];
+
+            AcceptReplication(manager);
+            manager.SystemCoordinator.Send(MakeMembersReplicated(
+                (Local, ClusterMemberRole.Voter), ("b:1", ClusterMemberRole.Voter),
+                ("w1:0", ClusterMemberRole.Voter), ("w2:0", ClusterMemberRole.Voter)));
+            await WaitForIdleAsync(manager);
+
+            (RaftOperationStatus status, _) = await SendRemoveMember(manager, removed);
+
+            Assert.Equal(RaftOperationStatus.Success, status);
+            Assert.DoesNotContain(manager.SystemCoordinator.GetMembership().Members, m => m.Endpoint == removed);
         }
     }
 

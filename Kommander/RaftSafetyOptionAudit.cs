@@ -127,6 +127,10 @@ public static class RaftSafetyOptionAudit
         // Diagnostics: a mark changes only the level of the startup audit line for a fence that is
         // already off. It never turns a fence off or on.
         [nameof(RaftConfiguration.IntendedFenceDeviations)] = RaftOptionKind.Diagnostics,
+        // Liveness: a placeholder that the host does not declare lets the removal of the only
+        // voter that holds data commit. Committed data stays correct, and no node can lead again.
+        // The audit cannot report it, because it reads options and not the roster.
+        [nameof(RaftConfiguration.PlaceholderVoters)] = RaftOptionKind.Liveness,
         [nameof(RaftConfiguration.SlowRaftStateMachineLog)] = RaftOptionKind.Diagnostics,
         [nameof(RaftConfiguration.SlowRaftWALMachineLog)] = RaftOptionKind.Diagnostics,
         [nameof(RaftConfiguration.ReadIOThreads)] = RaftOptionKind.Performance,

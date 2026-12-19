@@ -358,4 +358,51 @@ public class TestRaftConfigurationValidation
         RaftException ex = Assert.Throws<RaftException>(cfg.Validate);
         Assert.Contains("SnapshotChunkAckTimeout", ex.Message);
     }
+
+    // ── PlaceholderVoters must name other endpoints ───────────────────────────
+
+    [Fact]
+    public void Validate_PlaceholderVotersThatNameOtherEndpoints_DoesNotThrow()
+    {
+        RaftConfiguration cfg = new()
+        {
+            Host = "localhost",
+            Port = 9000,
+            PlaceholderVoters = ["embedded-witness-1:0", "embedded-witness-2:0"],
+        };
+        cfg.Validate();
+    }
+
+    [Fact]
+    public void Validate_NullPlaceholderVoters_Throws()
+    {
+        RaftConfiguration cfg = new() { PlaceholderVoters = null! };
+        RaftException ex = Assert.Throws<RaftException>(cfg.Validate);
+        Assert.Contains("PlaceholderVoters", ex.Message);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void Validate_BlankPlaceholderVoter_Throws(string entry)
+    {
+        RaftConfiguration cfg = new() { PlaceholderVoters = ["embedded-witness-1:0", entry] };
+        RaftException ex = Assert.Throws<RaftException>(cfg.Validate);
+        Assert.Contains("blank entry", ex.Message);
+    }
+
+    [Fact]
+    public void Validate_PlaceholderVotersThatNameTheLocalEndpoint_Throws()
+    {
+        // A node that declares itself a placeholder would not count itself as a holder of data,
+        // and every removal check on it would then give the wrong answer.
+        RaftConfiguration cfg = new()
+        {
+            Host = "localhost",
+            Port = 9000,
+            PlaceholderVoters = ["embedded-witness-1:0", "localhost:9000"],
+        };
+        RaftException ex = Assert.Throws<RaftException>(cfg.Validate);
+        Assert.Contains("'localhost:9000'", ex.Message);
+    }
 }

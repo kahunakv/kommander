@@ -476,11 +476,15 @@ internal sealed class ReplicaPlacementService
 
         if (replica.Role == RaftReplicaRole.Voter)
         {
-            int remainingVoters = range.Replicas.Count(r => r.Role == RaftReplicaRole.Voter && r.Endpoint != endpoint);
+            // Placeholder voters do not count. The placement pass takes its candidates from the
+            // roster voters, so a placeholder can be in a replica set, and a range whose only
+            // voter replicas are placeholders has no copy of its data.
+            int remainingVoters = range.Replicas.Count(r =>
+                r.Role == RaftReplicaRole.Voter && r.Endpoint != endpoint && !configuration.IsPlaceholderVoter(r.Endpoint));
             if (remainingVoters < 1)
             {
                 logger.LogError(
-                    "TryRemoveReplica: Refusing to remove {Endpoint} from partition {Id} — would leave zero voter replicas",
+                    "TryRemoveReplica: Refusing to remove {Endpoint} from partition {Id} — would leave zero voter replicas that hold data",
                     endpoint, message.PartitionId);
                 completion?.TrySetResult((RaftOperationStatus.InsufficientVoters, 0));
                 return;
