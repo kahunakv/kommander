@@ -811,6 +811,14 @@ public sealed class RaftPartitionStateMachine
                     return;
                 }
 
+                // Proposals short of quorum follow the current voters: one whose voters left would
+                // otherwise wait for their acks for the rest of the term and hold back every apply
+                // above it. Before the quiesced return and outside SendHeartbeat, which does nothing
+                // on a leader without peers. A commit here can step this leader down.
+                await ackProcessor.AlignUnresolvedProposalsAsync().ConfigureAwait(false);
+                if (coreState.NodeState != RaftNodeState.Leader)
+                    return;
+
                 // Converging leadership transfer: hand over as soon as the target is level with the
                 // last index (the ack path usually gets there first; this covers a handshake-only
                 // advance), or give the partition back to its callers once the bounded wait expires.

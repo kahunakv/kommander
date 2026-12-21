@@ -76,9 +76,9 @@ internal sealed class ProposalRegistry
     /// <summary>
     /// The tickets that may still be short of quorum: every registration is appended, and
     /// <see cref="CompactUnresolved"/> drops the ones that reached quorum or left the registry. The
-    /// unresolved scans (<see cref="HasUnresolvedProposal"/>, and <see cref="RetryUnresolved"/> on every
-    /// heartbeat) walk this instead of the whole registry, which also holds every settled proposal
-    /// of the last <see cref="SettledRetention"/>.
+    /// unresolved scans (<see cref="HasUnresolvedProposal"/>, <see cref="CollectUnresolved"/>, and
+    /// <see cref="RetryUnresolved"/> on every heartbeat) walk this instead of the whole registry,
+    /// which also holds every settled proposal of the last <see cref="SettledRetention"/>.
     /// </summary>
     private readonly List<HLCTimestamp> possiblyUnresolved = [];
 
@@ -220,6 +220,19 @@ internal sealed class ProposalRegistry
     {
         CompactUnresolved();
         return possiblyUnresolved.Count > 0;
+    }
+
+    /// <summary>
+    /// Appends every proposal that is short of quorum to <paramref name="into"/>, with its ticket, in
+    /// registration order. The caller gets a copy because completing a proposal can change the
+    /// registry: a commit that steps the leader down clears it.
+    /// </summary>
+    public void CollectUnresolved(List<(HLCTimestamp Ticket, RaftProposalQuorum Proposal)> into)
+    {
+        CompactUnresolved();
+
+        foreach (HLCTimestamp ticket in possiblyUnresolved)
+            into.Add((ticket, activeProposals[ticket]));
     }
 
     /// <summary>

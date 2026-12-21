@@ -153,6 +153,15 @@ installed meanwhile, the write returns `RaftOperationStatus.StaleSystemConfigura
 proposed. The placement pass re-plans from the installed map on its next tick. For the general rule,
 see section 14 of the [elastic partitions guide](elastic-partitions-developer-guide.md).
 
+A proposal records the voters of the range when it is registered. If the voters change before it
+reaches quorum, the leader aligns it with the current voters on its next tick
+(`ReplicationAckProcessor.AlignUnresolvedProposalsAsync`): a voter that left is removed together with
+its ack, and a new voter is added and must acknowledge the entry. If the quorum then holds, the
+proposal commits on that tick. A range trimmed to one voter therefore commits the entries that the
+removed voters did not acknowledge, when the leader's own copy is durable. Without this step, such an
+entry would hold back every later apply and every leadership confirmation of the range, and the fence
+would refuse the replicas that should come back.
+
 ---
 
 ## Partial materialization
@@ -595,10 +604,13 @@ and a balanced cluster does not thrash.
 | `Kommander/RaftManager.cs` | Partial materialization (`StartUserPartitions`), un-host teardown (`StopUnhostedPartition`) |
 | `Kommander/Scheduling/RaftPartitionHostAdapter.cs` | `Nodes` / `IsVoter` become per-partition |
 | `Kommander/Consensus/ElectionCoordinator.cs` | Campaign gates also check the local node's per-range voter role |
+| `Kommander/Consensus/ReplicationAckProcessor.cs` | Aligns the proposals that are short of quorum with the current voters |
 | `Kommander/IRaft.cs` | `GetPartitionReplicas`, `GetPartitionLeaderHint`, `HostsPartition`, `GetEffectiveReplicationFactor`, `SetReplicationFactorAsync` |
 | `Kommander/Communication/ICommunication.cs` | `ForwardReplicateLogs` (in-memory transport implements it) |
 | `Kommander.Tests/Scheduler/TestPlacementPlanner.cs` | Pure planner tests (even spread, repair, trim, stability, zones) |
 | `Kommander.Tests/Scheduler/TestReplicaPlacement.cs` | Lifecycle, partial materialization, peer/quorum seam, initial placement |
+| `Kommander.Tests/Scheduling/TestProposalVoterChange.cs` | A pending proposal after its voters change, on one state machine |
+| `Kommander.Tests/Simulation/TestTrimToOneVoterScenarios.cs` | Trim to one voter with a pending proposal, and the return of the replicas, on a simulated cluster |
 
 ---
 

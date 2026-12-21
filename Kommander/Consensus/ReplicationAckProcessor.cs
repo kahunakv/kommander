@@ -48,6 +48,12 @@ internal sealed class ReplicationAckProcessor
     /// <summary>Fails and drops in-flight proposals when a higher term forces a step-down.</summary>
     private readonly Action failAllActiveProposalWaiters;
 
+    /// <summary>
+    /// Scratch buffer for <see cref="AlignUnresolvedProposalsAsync"/>, which runs on every leader
+    /// tick. Executor thread only, cleared after each use so it retains no proposal.
+    /// </summary>
+    private readonly List<(HLCTimestamp Ticket, RaftProposalQuorum Proposal)> alignScratch = [];
+
     public ReplicationAckProcessor(
         IRaftPartitionHost host,
         IRaftWalFacade wal,
@@ -509,11 +515,76 @@ internal sealed class ReplicationAckProcessor
     internal Func<RaftProposalQuorum, HLCTimestamp, Task>? CommitAtQuorum { get; set; }
 
     /// <summary>
+    /// Aligns every proposal that is short of quorum with the current voters of the partition, and
+    /// completes the ones whose quorum then holds. Runs on the leader tick.
+    ///
+    /// <para><b>Reason.</b> A proposal is registered with the voters of that moment, and an ack is
+    /// what completes it. When voters leave the replica set (or the roster) first, the acks that the
+    /// old majority needs never arrive. A partition trimmed to one voter then keeps the proposal
+    /// pending for the rest of the term while later proposals commit above it. The leader applies
+    /// nothing above a pending entry, so its applied frontier stays below its commit frontier, no
+    /// leadership confirmation completes, and each replica change is refused, including the one that
+    /// adds the replicas back.</para>
+    ///
+    /// <para><b>Safety.</b> The entry commits when a majority of the current voters holds it, which is
+    /// the rule every later proposal already follows. Each proposal is counted by its own acks: a
+    /// later commit is no proof for an earlier entry, because a follower can acknowledge an entry
+    /// above a hole in its log.</para>
+    ///
+    /// <para><b>Placement.</b> The heartbeat retry cannot host this step: a leader without peers sends
+    /// no heartbeat, and that is the leader that needs it. The tick is also often enough to drop the
+    /// ack of a voter that left before a new voter can be promoted in its place.</para>
+    /// </summary>
+    public ValueTask AlignUnresolvedProposalsAsync() =>
+        proposals.HasUnresolvedProposal() ? AlignUnresolvedProposalsCoreAsync() : ValueTask.CompletedTask;
+
+    private async ValueTask AlignUnresolvedProposalsCoreAsync()
+    {
+        long term = coreState.CurrentTerm;
+
+        try
+        {
+            proposals.CollectUnresolved(alignScratch);
+
+            foreach ((HLCTimestamp ticket, RaftProposalQuorum proposal) in alignScratch)
+            {
+                // A commit below can step this leader down. The demotion fails every waiter and
+                // clears the registry, and a pooled proposal may then serve another ticket.
+                if (coreState.NodeState != RaftNodeState.Leader || coreState.CurrentTerm != term
+                    || !proposals.TryGet(ticket, out RaftProposalQuorum? current) || !ReferenceEquals(current, proposal))
+                    break;
+
+                if (!proposal.AlignVoters(host, out List<string>? removed, out List<string>? added))
+                    continue;
+
+                bool hasQuorum = proposal.HasQuorum();
+
+                if (logger.IsEnabled(LogLevel.Information))
+                    logger.LogInfoProposalVotersChanged(
+                        host.LocalEndpoint, host.PartitionId, coreState.NodeState, ticket,
+                        proposal.Logs.Count > 0 ? proposal.Logs[0].Id : -1,
+                        removed is null ? "none" : string.Join(',', removed),
+                        added is null ? "none" : string.Join(',', added),
+                        hasQuorum);
+
+                if (hasQuorum && CompleteQuorum(proposal, ticket, quorumStartTicks: 0) && CommitAtQuorum is { } commitAtQuorum)
+                    await commitAtQuorum(proposal, ticket).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            alignScratch.Clear();
+        }
+    }
+
+    /// <summary>
     /// The step a proposal takes once <see cref="RaftProposalQuorum.HasQuorum"/> first holds: mark it
     /// Completed, release the caller (the manual two-phase propose, or the single-fsync fast path),
-    /// and enqueue the commit marker. Reached from the follower ack that made the quorum, or — for a
-    /// proposal fanned out before its local write — from the leader's own propose completion when the
-    /// followers' acks got there first (<see cref="WalCompletionRouter"/>).
+    /// and enqueue the commit marker. Reached from the follower ack that made the quorum, from the
+    /// leader tick when a change of the voters made it
+    /// (<see cref="AlignUnresolvedProposalsAsync"/>), or — for a proposal fanned out before its local
+    /// write — from the leader's own propose completion when the followers' acks got there first
+    /// (<see cref="WalCompletionRouter"/>).
     /// </summary>
     /// <param name="quorumStartTicks">Round-stage stamp of the step that made the quorum (0 when stages are off).</param>
     /// <returns>

@@ -1,5 +1,7 @@
 
+using Kommander.Consensus;
 using Kommander.Data;
+using Kommander.Scheduling;
 using Kommander.Time;
 
 namespace Kommander;
@@ -25,7 +27,8 @@ public sealed class RaftProposalQuorum
     /// O(1) comparison rather than a per-call LINQ scan of the <see cref="nodes"/> values.
     /// Reset in lockstep with <see cref="nodes"/>: cleared in <see cref="Reset"/> and
     /// <see cref="Clear"/>, left untouched by <see cref="AddExpectedNodeCompletion"/> (new
-    /// nodes start incomplete).
+    /// nodes start incomplete), and decremented by <see cref="AlignVoters"/> for each completed
+    /// node it removes.
     /// </summary>
     private int completedNodeCount;
 
@@ -223,6 +226,59 @@ public sealed class RaftProposalQuorum
             flag = true;
             completedNodeCount++;
         }
+    }
+
+    /// <summary>
+    /// Aligns the expected voters of a proposal that is short of quorum with the current voters of
+    /// the partition. The registration records the voters of that moment. When voters leave later,
+    /// the old majority can be out of reach for the rest of the term: the voters that left receive
+    /// no retry and send no ack.
+    ///
+    /// <para>An endpoint that is no longer a voter leaves together with its ack, because its copy
+    /// does not count toward a majority of the current voters. A new voter is added as not
+    /// completed, and the leader's retry sends the entries to it. The acks of the voters that stay
+    /// are kept. The local endpoint always stays, as at registration.</para>
+    ///
+    /// <para>Only <see cref="IRaftPartitionHost.IsVoter"/> decides a removal. An endpoint that is
+    /// absent from <see cref="IRaftPartitionHost.Nodes"/> while it is still a voter must stay
+    /// expected; its removal would shrink the majority below that of the committed voters.</para>
+    ///
+    /// <para>The caller must check <see cref="HasQuorum"/> and complete the proposal in the same
+    /// executor turn. <see cref="ProposalRegistry"/> stops tracking a proposal as unresolved when
+    /// its quorum holds, so a proposal that is aligned and left there never commits.</para>
+    /// </summary>
+    /// <param name="host">The partition host that names the current peers and voters.</param>
+    /// <param name="removed">The endpoints removed, or null when there are none.</param>
+    /// <param name="added">The endpoints added, or null when there are none.</param>
+    /// <returns>True when the expected voters changed. A call that changes nothing allocates nothing.</returns>
+    internal bool AlignVoters(IRaftPartitionHost host, out List<string>? removed, out List<string>? added)
+    {
+        removed = null;
+        added = null;
+
+        if (completed || State != RaftProposalState.Incomplete)
+            return false;
+
+        // Dictionary permits Remove during its own enumeration.
+        foreach (KeyValuePair<string, bool> pair in nodes)
+        {
+            if (pair.Key == host.LocalEndpoint || host.IsVoter(pair.Key))
+                continue;
+
+            nodes.Remove(pair.Key);
+            if (pair.Value)
+                completedNodeCount--;
+
+            (removed ??= []).Add(pair.Key);
+        }
+
+        foreach (RaftNode node in RaftPeers.Each(host.Nodes))
+        {
+            if (host.IsVoter(node.Endpoint) && nodes.TryAdd(node.Endpoint, false))
+                (added ??= []).Add(node.Endpoint);
+        }
+
+        return removed is not null || added is not null;
     }
 
     /// <summary>

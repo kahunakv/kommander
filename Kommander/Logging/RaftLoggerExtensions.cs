@@ -36,6 +36,9 @@ public static partial class RaftLoggerExtensions
     [LoggerMessage(Level = LogLevel.Information, Message = "[{LocalEndpoint}/{PartitionId}/{State}] Proposal completed at {Timestamp} Time={Elapsed}ms")]
     public static partial void LogInfoProposalCompletedAt(this ILogger<IRaft> logger, string localEndpoint, int partitionId, RaftNodeState state, HLCTimestamp timestamp, double elapsed);
 
+    [LoggerMessage(Level = LogLevel.Information, Message = "[{LocalEndpoint}/{PartitionId}/{State}] The voters changed while proposal {Timestamp} (first entry {FirstId}) was short of quorum: removed {Removed}, added {Added}; quorum of the current voters: {HasQuorum}")]
+    public static partial void LogInfoProposalVotersChanged(this ILogger<IRaft> logger, string localEndpoint, int partitionId, RaftNodeState state, HLCTimestamp timestamp, long firstId, string removed, string added, bool hasQuorum);
+
     [LoggerMessage(Level = LogLevel.Debug, Message = "[{LocalEndpoint}/{PartitionId}/{State}] Committed proposal {Timestamp} Logs={Logs} Time={Elapsed}ms")]
     public static partial void LogDebugCommittedLogs(this ILogger<IRaft> logger, string localEndpoint, int partitionId, RaftNodeState state, HLCTimestamp timestamp, string logs, double elapsed);
 

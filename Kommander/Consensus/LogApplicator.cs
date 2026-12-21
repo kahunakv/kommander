@@ -405,7 +405,9 @@ internal sealed class LogApplicator
     /// later delivery hit the exactly-once guard in <see cref="ApplyLogToConsumerAsync"/> and skip
     /// the entry permanently — the leader-only applied-sequence hole found by Jepsen. This applies
     /// even with <paramref name="skipGaps"/>: a sole voter's in-flight proposals still resolve via
-    /// self-quorum, so they must not be advanced over either.</para>
+    /// self-quorum, so they must not be advanced over either. That includes a proposal registered
+    /// while the partition had more voters, which the leader tick completes
+    /// (<see cref="ReplicationAckProcessor.AlignUnresolvedProposalsAsync"/>).</para>
     /// </summary>
     public async Task<InheritedDrainStatus> DrainInheritedAppliesAsync(long from, long upToIndex, bool skipGaps = false)
     {
