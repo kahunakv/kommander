@@ -934,6 +934,12 @@ public static class KommanderMetrics
 #endif
 
         Meter.CreateObservableGauge(
+            "raft.transport.send_in_flight_ms",
+            MeasureTransportSendsInFlight,
+            unit: "ms",
+            description: "Age of the outbound send in flight to each peer, tagged by peer; 0 when the peer's sender is idle. A value that climbs toward three times TransportSendTimeout is a blocked sender: no Raft message reaches that peer from this node until the send ends or is abandoned.");
+
+        Meter.CreateObservableGauge(
             "raft.executor.client_queue_depth",
             MeasureClientQueueDepths,
             description: "Current number of client proposals pending in each partition executor's queue.");
@@ -1084,19 +1090,78 @@ public static class KommanderMetrics
             visit(receiver);
     }
 
+    // ── Transport dispatcher ──────────────────────────────────────────────────
+
+    private static readonly object _transportDispatcherLock = new();
+    private static readonly List<WeakReference<Kommander.Communication.RaftTransportDispatcher>> _registeredTransportDispatchers = [];
+
+    /// <summary>
+    /// Outbound sends that reached <c>RaftConfiguration.TransportSendTimeout</c> and were given up,
+    /// tagged by <c>peer</c> and by <c>stage</c>: <c>lock</c> (the wait for a gRPC stream's write
+    /// lock), <c>write</c> (a gRPC stream write; the channel slot is rebuilt), <c>handshake</c> (the
+    /// unary call's deadline) and <c>dispatcher</c> (a whole send, given up by the endpoint worker).
+    /// A count that grows for a peer that answers other nodes is a sender that the library did not
+    /// unblock on its own.
+    /// </summary>
+    internal static readonly Counter<long> TransportSendTimeoutsTotal =
+        Meter.CreateCounter<long>(
+            "raft.transport.send_timeouts_total",
+            description: "Outbound sends given up at TransportSendTimeout, by peer and stage (lock, write, handshake, dispatcher).");
+
+    internal static void RecordSendTimeout(string peer, string stage) =>
+        TransportSendTimeoutsTotal.Add(
+            1,
+            new KeyValuePair<string, object?>("peer", peer),
+            new KeyValuePair<string, object?>("stage", stage));
+
+    /// <summary>
+    /// Registers a transport dispatcher so the age of each peer's send in flight feeds the
+    /// <c>raft.transport.send_in_flight_ms</c> gauge. Called by the dispatcher's constructor; weak
+    /// references let a disposed manager's dispatcher be collected without unregistration.
+    /// </summary>
+    internal static void RegisterTransportDispatcher(Kommander.Communication.RaftTransportDispatcher dispatcher)
+    {
+        lock (_transportDispatcherLock)
+            _registeredTransportDispatchers.Add(new WeakReference<Kommander.Communication.RaftTransportDispatcher>(dispatcher));
+    }
+
+    private static IEnumerable<Measurement<long>> MeasureTransportSendsInFlight()
+    {
+        List<Measurement<long>> result = [];
+
+        lock (_transportDispatcherLock)
+        {
+            for (int i = _registeredTransportDispatchers.Count - 1; i >= 0; i--)
+            {
+                if (!_registeredTransportDispatchers[i].TryGetTarget(out Kommander.Communication.RaftTransportDispatcher? dispatcher))
+                {
+                    _registeredTransportDispatchers.RemoveAt(i);
+                    continue;
+                }
+
+                foreach ((string endpoint, long ageMs) in dispatcher.SnapshotSendsInFlight())
+                    result.Add(new Measurement<long>(ageMs, new KeyValuePair<string, object?>("peer", endpoint)));
+            }
+        }
+
+        return result;
+    }
+
 #if !BROWSER
     // ── Transport ─────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Pooled gRPC channels the transport watchdog disposed and reopened because they had stopped
-    /// reconnecting (see <c>ChannelConnectivityWatchdog</c>), tagged by <c>peer</c>. A rebuild while
-    /// the peer is down is harmless churn; a rebuild while the peer answers other nodes is the
-    /// one-way channel failure of the 1.13.3 inst3 soak, caught and repaired.
+    /// Pooled gRPC channels the transport disposed and reopened, tagged by <c>peer</c>: by the
+    /// watchdog because they had stopped reconnecting (see <c>ChannelConnectivityWatchdog</c>), or
+    /// by a sender because a write or a handshake on them reached
+    /// <c>RaftConfiguration.TransportSendTimeout</c>. A rebuild while the peer is down is harmless
+    /// churn; a rebuild while the peer answers other nodes is the one-way channel failure of the
+    /// 1.13.3 inst3 soak, caught and repaired.
     /// </summary>
     internal static readonly Counter<long> TransportChannelRebuildsTotal =
         Meter.CreateCounter<long>(
             "raft.transport.channel_rebuilds_total",
-            description: "Pooled gRPC channels rebuilt by the transport watchdog because they stopped reconnecting, by peer.");
+            description: "Pooled gRPC channels rebuilt because they stopped reconnecting or because a send on them reached TransportSendTimeout, by peer.");
 
     internal static void RecordChannelRebuild(string peerUrl) =>
         TransportChannelRebuildsTotal.Add(1, new KeyValuePair<string, object?>("peer", peerUrl));

@@ -426,6 +426,15 @@ Each pooled channel has a separate TCP/HTTP2 connection. The effective concurren
 
 A channel that spends 30 s in `TransientFailure` with no connect attempt (grpc-dotnet issue #2734) is disposed and rebuilt, and its streaming call re-opens on the new channel. `SharedChannels.GetChannelHealth(url)` shows this per peer. The metrics are the `raft.transport.channel_rebuilds_total` counter and the `raft.transport.channels_in_transient_failure` gauge.
 
+Each send to a peer has a time limit, `TransportSendTimeout` (default 15 s; zero disables it). A node sends one frame at a time to each peer, so a send that does not return stops all Raft messages to that peer.
+
+- A write on a streaming call that reaches the limit is abandoned. The streaming call re-opens, and its channel is rebuilt.
+- A wait for the write lock of a streaming call has the same limit.
+- The unary `Handshake` call has the limit as its deadline. A channel that is not `Ready` at the deadline is rebuilt.
+- A sender abandons a full send that stays in flight for three times the limit. This rule applies to all transports. The sender logs a Warning with the channel state of each pooled channel, then sends the next batch.
+
+The messages of an abandoned send are lost. The heartbeat, backfill, and election paths send them again. The metrics are the `raft.transport.send_timeouts_total` counter (tags `peer` and `stage`) and the `raft.transport.send_in_flight_ms` gauge (tag `peer`). Keep the limit above the 10 s connect budget of a channel, so that a connect attempt to a stopped peer ends with its own error.
+
 ## Replicating Logs
 
 Call `ReplicateLogs` on the partition leader.

@@ -19,11 +19,29 @@ namespace Kommander.Communication;
 /// Batching is opportunistic — messages that accumulate while a prior batch is in-flight are
 /// automatically grouped without any artificial delay.</para>
 ///
+/// <para><b>A send has a time limit.</b> A worker awaits each send before it reads its queue
+/// again, which is what keeps a peer's frames in order. It also means that one send that never
+/// returns stops every Raft message to that peer, for all partitions: heartbeats, entries, votes,
+/// handshakes and acks. A worker therefore stops waiting for a send after
+/// <see cref="SendAbandonBudgets"/> times <see cref="RaftConfiguration.TransportSendTimeout"/>, logs
+/// a Warning with the peer's channel states, drops the batch and continues. The transports have
+/// tighter limits of their own; this one holds for any transport and for any wait they missed.
+/// The cost is order: an abandoned send can still be in flight when the next one starts. Raft
+/// tolerates lost and reordered messages, and a peer with a send that old has no order to keep.</para>
+///
 /// <para>This class has no actor or Nixie dependency.</para>
 /// </summary>
 internal sealed class RaftTransportDispatcher : IDisposable
 {
     private const int MaxBatchSize = 64;
+
+    /// <summary>
+    /// How many <see cref="RaftConfiguration.TransportSendTimeout"/> budgets a whole send may take
+    /// before its worker abandons it: one for the transport's wait for a stream lock, one for its
+    /// write, and one of margin, so that the transport's own limits (which rebuild the channel and
+    /// name the stage) always fire first when they can fire at all.
+    /// </summary>
+    internal const int SendAbandonBudgets = 3;
 
     // ── Per-endpoint worker ───────────────────────────────────────────────────
 
@@ -91,6 +109,19 @@ internal sealed class RaftTransportDispatcher : IDisposable
         private readonly ICommunication _communication;
         private readonly bool _manualExecution;
 
+        /// <summary>
+        /// How long the loop waits for one send before it abandons it;
+        /// <see cref="Timeout.InfiniteTimeSpan"/> when the limit is off. Not used in manual mode: a
+        /// deterministic run has no wall-clock timer, and its transport completes each send inline.
+        /// </summary>
+        private readonly TimeSpan _sendAbandonAfter;
+
+        /// <summary>
+        /// <see cref="Environment.TickCount64"/> when the send in flight started, 0 when the loop is
+        /// not in a send. Written by the loop, read by the metrics gauge.
+        /// </summary>
+        private long _sendStartedMs;
+
         internal EndpointWorker(
             RaftManager manager,
             RaftNode node,
@@ -98,10 +129,12 @@ internal sealed class RaftTransportDispatcher : IDisposable
             ILogger<IRaft> logger,
             long maxQueuedPayloadBytes,
             long maxBatchPayloadBytes,
-            bool manualExecution = false)
+            bool manualExecution = false,
+            TimeSpan? sendAbandonAfter = null)
         {
             _maxQueuedPayloadBytes = maxQueuedPayloadBytes;
             _maxBatchPayloadBytes = maxBatchPayloadBytes;
+            _sendAbandonAfter = sendAbandonAfter ?? Timeout.InfiniteTimeSpan;
             _logger = logger;
             _endpoint = node.Endpoint;
             _manager = manager;
@@ -370,7 +403,7 @@ internal sealed class RaftTransportDispatcher : IDisposable
 
                 try
                 {
-                    await Send(batch, manager, node, communication, logger).ConfigureAwait(false);
+                    await SendWithinLimitAsync(batch).ConfigureAwait(false);
                     _failures.NoteSuccess();
                 }
                 catch (Exception ex)
@@ -395,7 +428,7 @@ internal sealed class RaftTransportDispatcher : IDisposable
             {
                 try
                 {
-                    await Send(batch, manager, node, communication, logger).ConfigureAwait(false);
+                    await SendWithinLimitAsync(batch).ConfigureAwait(false);
                     _failures.NoteSuccess();
                 }
                 catch (Exception ex)
@@ -404,6 +437,111 @@ internal sealed class RaftTransportDispatcher : IDisposable
                 }
                 finally { ReleaseBatchBytes(batch); }
             }
+        }
+
+        // ── Send limit ────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Age in milliseconds of the send in flight, or 0 when the loop is not in a send. Feeds
+        /// the <c>raft.transport.send_in_flight_ms</c> gauge.
+        /// </summary>
+        internal long SendInFlightMs
+        {
+            get
+            {
+                long started = Volatile.Read(ref _sendStartedMs);
+                return started == 0 ? 0 : Math.Max(0, Environment.TickCount64 - started);
+            }
+        }
+
+        /// <summary>
+        /// Sends one batch and stops waiting for it after <see cref="_sendAbandonAfter"/>. See the
+        /// class summary for why the loop must not await a send without a limit.
+        ///
+        /// <para><paramref name="batch"/> is the loop's reused list. <see cref="Send"/> reads it
+        /// only before its first await, so the loop can refill the list while an abandoned send is
+        /// still in flight. The pooled wrapper objects of an abandoned send stay with it:
+        /// <see cref="Send"/> returns them in its own <c>finally</c>, when the transport call ends,
+        /// or never.</para>
+        ///
+        /// <para>Not an <see langword="async"/> method: a send that completes at once (the in-memory
+        /// transport, a gRPC write with flow-control credit) pays for no timer and no state machine.</para>
+        /// </summary>
+        private Task SendWithinLimitAsync(List<QueuedMessage> batch)
+        {
+            Volatile.Write(ref _sendStartedMs, Math.Max(1, Environment.TickCount64));
+
+            Task send = Send(batch, _manager, _node, _communication, _logger);
+
+            if (send.IsCompletedSuccessfully)
+            {
+                Volatile.Write(ref _sendStartedMs, 0);
+                return send;
+            }
+
+            return AwaitSendAsync(send, batch.Count);
+        }
+
+        private async Task AwaitSendAsync(Task send, int messages)
+        {
+            try
+            {
+                // Timeout.InfiniteTimeSpan returns the send task itself: no timer when the limit is off.
+                await send.WaitAsync(_sendAbandonAfter).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                if (!send.IsCompleted)
+                    throw AbandonSend(send, messages);
+
+                // The send ended as the timer fired (or failed with a timeout of its own): its
+                // result is the result.
+                await send.ConfigureAwait(false);
+            }
+            finally
+            {
+                Volatile.Write(ref _sendStartedMs, 0);
+            }
+        }
+
+        /// <summary>
+        /// Gives up a send that reached the limit and returns the exception for the loop to record.
+        /// The Warning is written here, and not left to <see cref="_failures"/>, because a blocked
+        /// sender usually follows a network fault: its failure episode is already open, and an open
+        /// episode prints a failure at Debug only. The channel states in the line are the evidence
+        /// that names what held the send.
+        /// </summary>
+        private TransportSendTimeoutException AbandonSend(Task send, int messages)
+        {
+            // Nobody awaits the send now; its later fault must not reach the finalizer thread.
+            _ = send.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+
+            KommanderMetrics.RecordSendTimeout(_endpoint, "dispatcher");
+
+            string channels = DescribeChannels();
+            double limitMs = _sendAbandonAfter.TotalMilliseconds;
+
+            _logger.LogWarning(
+                "[RaftTransportDispatcher/{Endpoint}] A send of {Messages} messages was in flight for {LimitMs:F0} ms and did not return. The sender abandons it and continues with the next batch; the Raft retry paths re-send what it carried. gRPC channels to the peer: {Channels}",
+                _endpoint, messages, limitMs, channels);
+
+            return new TransportSendTimeoutException(
+                $"A send of {messages} messages to {_endpoint} did not return in {limitMs:F0} ms and was abandoned by its sender. gRPC channels to the peer: {channels}",
+                writeAbandoned: true);
+        }
+
+        /// <summary>The peer's pooled gRPC channels on one line; <c>no pool</c> for another transport.</summary>
+        private string DescribeChannels()
+        {
+#if !BROWSER
+            return SharedChannels.DescribeChannelHealth(_manager.Configuration.GrpcScheme + _endpoint);
+#else
+            return "no pool";
+#endif
         }
 
         // ── Dispatch helpers ──────────────────────────────────────────────────
@@ -656,13 +794,22 @@ internal sealed class RaftTransportDispatcher : IDisposable
     /// <summary>True when no endpoint worker owns a loop and a caller drives every send.</summary>
     private readonly bool _manualExecution;
 
+    /// <summary>How long a worker waits for one send; <see cref="Timeout.InfiniteTimeSpan"/> when the limit is off.</summary>
+    private readonly TimeSpan _sendAbandonAfter;
+
+    /// <param name="sendTimeout">
+    /// <see cref="RaftConfiguration.TransportSendTimeout"/>. A worker abandons a send after
+    /// <see cref="SendAbandonBudgets"/> times this value. <see langword="null"/>, zero, a negative
+    /// value or <see cref="Timeout.InfiniteTimeSpan"/> turns the limit off.
+    /// </param>
     internal RaftTransportDispatcher(
         RaftManager manager,
         ICommunication communication,
         ILogger<IRaft> logger,
         long maxQueuedPayloadBytesPerPeer = 64L * 1024 * 1024,
         long maxBatchPayloadBytes = 4L * 1024 * 1024,
-        bool manualExecution = false)
+        bool manualExecution = false,
+        TimeSpan? sendTimeout = null)
     {
         _manager = manager;
         _communication = communication;
@@ -670,6 +817,21 @@ internal sealed class RaftTransportDispatcher : IDisposable
         _maxQueuedPayloadBytesPerPeer = maxQueuedPayloadBytesPerPeer;
         _maxBatchPayloadBytes = maxBatchPayloadBytes;
         _manualExecution = manualExecution;
+        _sendAbandonAfter = sendTimeout is { } limit && limit > TimeSpan.Zero
+            ? limit * SendAbandonBudgets
+            : Timeout.InfiniteTimeSpan;
+
+        KommanderMetrics.RegisterTransportDispatcher(this);
+    }
+
+    /// <summary>
+    /// Each peer with the age in milliseconds of its send in flight (0 when its sender is idle).
+    /// Read by the <c>raft.transport.send_in_flight_ms</c> gauge.
+    /// </summary>
+    internal IEnumerable<(string Endpoint, long AgeMs)> SnapshotSendsInFlight()
+    {
+        foreach (KeyValuePair<string, EndpointWorker> entry in _workers)
+            yield return (entry.Key, entry.Value.SendInFlightMs);
     }
 
     /// <summary>
@@ -723,7 +885,7 @@ internal sealed class RaftTransportDispatcher : IDisposable
             worker = _workers.GetOrAdd(
                 endpoint,
                 ep => new EndpointWorker(
-                    _manager, new RaftNode(ep), _communication, _logger, _maxQueuedPayloadBytesPerPeer, _maxBatchPayloadBytes, _manualExecution));
+                    _manager, new RaftNode(ep), _communication, _logger, _maxQueuedPayloadBytesPerPeer, _maxBatchPayloadBytes, _manualExecution, _sendAbandonAfter));
 
         worker.Enqueue(request);
     }

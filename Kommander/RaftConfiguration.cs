@@ -920,6 +920,42 @@ public class RaftConfiguration
     /// </summary>
     public long MaxOutboundBatchBytes { get; set; } = 4L * 1024 * 1024;
 
+    /// <summary>
+    /// Longest time one outbound send step to a peer may stay in flight. Default 15 s. Zero
+    /// disables every limit described here.
+    /// <para>
+    /// The gRPC transport applies it three times: to the wait for a stream's write lock, to each
+    /// write on the stream, and as the deadline of the unary <c>Handshake</c>. A write that reaches
+    /// the limit is abandoned: its stream is flagged as faulted and the pooled channel under it is
+    /// rebuilt, because a new stream on a channel that does not connect would wait the same way.
+    /// The frame is lost, which is safe: every Raft message is re-sent by the heartbeat, backfill
+    /// or election path.
+    /// </para>
+    /// <para>
+    /// The transport dispatcher applies a second, transport-independent limit of three times this
+    /// value to a whole send (lock wait, write, and one budget of margin). It sends one frame at a
+    /// time to each peer and awaits it, so a send that never returns stopped every Raft message to
+    /// that peer, for all partitions, with nothing in the log: a Kahuna nightly lost one directed
+    /// link this way for the rest of the run after a network partition healed. At the limit the
+    /// dispatcher logs a Warning with the peer's channel states, drops the batch and continues.
+    /// </para>
+    /// <para>
+    /// Keep it above the 10 s connect budget of a pooled channel: an attempt to a dead peer then
+    /// ends with the library's own error, and this limit fires only when the library does not end
+    /// the call. A lower value rebuilds channels to a peer that is merely slow to accept a
+    /// connection.
+    /// </para>
+    /// </summary>
+    public TimeSpan TransportSendTimeout { get; set; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// <see cref="TransportSendTimeout"/> as the transports use it: <see cref="Timeout.InfiniteTimeSpan"/>
+    /// when the option is zero, so <c>SemaphoreSlim.WaitAsync</c> and <c>Task.WaitAsync</c> take it
+    /// unchanged and wait without a limit.
+    /// </summary>
+    internal TimeSpan GetEffectiveTransportSendTimeout() =>
+        TransportSendTimeout > TimeSpan.Zero ? TransportSendTimeout : Timeout.InfiniteTimeSpan;
+
     private const int GrpcChannelsPerNodeMax = 64;
 
     // Warn at most once per process so repeated calls don't spam.
@@ -2285,6 +2321,10 @@ public class RaftConfiguration
         if (GrpcMaxMessageBytes <= 0)
             throw new RaftException(
                 $"[Kommander] GrpcMaxMessageBytes ({GrpcMaxMessageBytes}) must be positive.");
+
+        if (TransportSendTimeout < TimeSpan.Zero)
+            throw new RaftException(
+                $"[Kommander] TransportSendTimeout ({TransportSendTimeout}) must not be negative; use zero to disable the send limits.");
 
         if (MaxOutboundBatchBytes > GrpcMaxMessageBytes)
             throw new RaftException(

@@ -6,6 +6,7 @@ using Kommander.Gossip;
 using Kommander.Tests.Scheduling;
 using Kommander.Time;
 using Kommander.WAL;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Kommander.Tests.Scheduler;
@@ -21,6 +22,7 @@ namespace Kommander.Tests.Scheduler;
 /// - Multi-endpoint isolation: messages to different endpoints use separate workers.
 /// - Payload conversion: each of the 5 request types routes through the correct method.
 /// - Enqueue after Stop: enqueuing after Stop() is a no-op.
+/// - Send limit: a send that never completes is abandoned and the peer's later messages arrive.
 /// </summary>
 public sealed class TestRaftTransportDispatcher
 {
@@ -735,5 +737,201 @@ public sealed class TestRaftTransportDispatcher
             Assert.Equal(typeName, call.Kind);
             Assert.Equal(Ep, call.DestinationEndpoint);
         }
+    }
+
+    // ── Send limit ────────────────────────────────────────────────────────────
+
+    /// <summary>Records every log line with its level, so a test can ask for the abandon Warning.</summary>
+    private sealed class RecordingLogger : ILogger<IRaft>
+    {
+        private readonly List<(LogLevel Level, string Message)> _lines = [];
+
+        public int Count(LogLevel level, string substring)
+        {
+            lock (_lines)
+                return _lines.Count(l => l.Level == level && l.Message.Contains(substring));
+        }
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => logLevel != LogLevel.None;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+                                Func<TState, Exception?, string> formatter)
+        {
+            lock (_lines)
+                _lines.Add((logLevel, formatter(state, exception)));
+        }
+    }
+
+    private static RaftManager BuildManager() =>
+        new(
+            new RaftConfiguration { Host = "localhost", Port = 9000, InitialPartitions = 0 },
+            new StaticDiscovery([]),
+            new InMemoryWAL(NullLogger<IRaft>.Instance),
+            new CapturingCommunication(),
+            new HybridLogicalClock(),
+            NullLogger<IRaft>.Instance);
+
+    /// <summary>The message kinds that reached the transport, a batch counted item by item.</summary>
+    private static List<string> DeliveredKinds(CapturingCommunication comm)
+    {
+        List<string> kinds = [];
+
+        foreach (CapturingCommunication.Call call in comm.Calls)
+        {
+            if (call.Kind != "BatchRequests")
+            {
+                kinds.Add(call.Kind);
+                continue;
+            }
+
+            foreach (BatchRequestsRequestItem item in ((BatchRequestsRequest)call.Payload).Requests!)
+                kinds.Add(item.Type.ToString());
+        }
+
+        return kinds;
+    }
+
+    private static async Task<bool> WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        long deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
+
+        while (Environment.TickCount64 < deadline)
+        {
+            if (condition())
+                return true;
+
+            await Task.Delay(10, TestContext.Current.CancellationToken);
+        }
+
+        return condition();
+    }
+
+    /// <summary>
+    /// The failure of the Kahuna nightly (Kommander 1.16.13): the first send to a peer never
+    /// returns. The worker awaited it without a limit, so the vote and the handshake behind it
+    /// never left. With a limit the worker abandons the send, logs one Warning, releases the
+    /// batch's byte reservation, and the later messages arrive.
+    /// </summary>
+    [Fact]
+    public async Task SendThatNeverCompletes_IsAbandoned_AndLaterVoteAndHandshakeArrive()
+    {
+        CapturingCommunication comm = new();
+        RecordingLogger logger = new();
+        TimeSpan sendTimeout = TimeSpan.FromMilliseconds(100);
+
+        using RaftManager manager = BuildManager();
+
+        // The byte budget is exactly the stuck message: while its reservation is held, the peer
+        // is saturated.
+        RaftTransportDispatcher dispatcher = new(manager, comm, logger,
+            maxQueuedPayloadBytesPerPeer: 1000 + 128,
+            sendTimeout: sendTimeout);
+
+        const string Ep = "node-a:8001";
+
+        // Never completed: the first send does not return for the whole test.
+        TaskCompletionSource<bool> never = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<bool> entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        comm.SetGate(never, entered);
+
+        dispatcher.Enqueue(Ep, MakePayloadAppendLogs(Ep, term: 1, payloadSize: 1000));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.True(dispatcher.IsOutboundQueueSaturated(Ep));
+        Assert.True(await WaitUntilAsync(
+            () => dispatcher.SnapshotSendsInFlight().Any(s => s.Endpoint == Ep && s.AgeMs > 0),
+            TimeSpan.FromSeconds(5)), "the gauge shows the send in flight");
+
+        dispatcher.Enqueue(Ep, MakeVote(Ep));
+        dispatcher.Enqueue(Ep, MakeHandshake(Ep));
+
+        // The limit is three budgets (300 ms). Ten seconds is slack for a loaded machine, and it
+        // is far below "never", which is what the worker did before.
+        Assert.True(await WaitUntilAsync(
+            () =>
+            {
+                List<string> kinds = DeliveredKinds(comm);
+                return kinds.Contains("Vote") && kinds.Contains("Handshake");
+            },
+            TimeSpan.FromSeconds(10)), "the vote and the handshake behind the stuck send arrive");
+
+        Assert.DoesNotContain("AppendLogs", DeliveredKinds(comm));
+        Assert.Equal(1, logger.Count(LogLevel.Warning, "did not return"));
+        Assert.False(dispatcher.IsOutboundQueueSaturated(Ep), "the abandoned batch released its bytes");
+        Assert.True(await WaitUntilAsync(
+            () => dispatcher.SnapshotSendsInFlight().All(s => s.AgeMs == 0),
+            TimeSpan.FromSeconds(5)), "no send is in flight after the abandon");
+
+        // The worker is alive: Dispose joins its loop at once, with the first send still pending.
+        long disposeStarted = Environment.TickCount64;
+        dispatcher.Dispose();
+        Assert.True(Environment.TickCount64 - disposeStarted < 4000, "the loop ended; Dispose did not wait out its 5 s join");
+    }
+
+    /// <summary>
+    /// The control for the test above: the same sequence with the limit off. The vote stays behind
+    /// the stuck send. It shows that the limit, and nothing else in the dispatcher, moves the vote.
+    /// </summary>
+    [Fact]
+    public async Task WithTheSendLimitOff_ASendThatNeverCompletes_StopsThePeer()
+    {
+        CapturingCommunication comm = new();
+
+        using RaftManager manager = BuildManager();
+        RaftTransportDispatcher dispatcher = new(manager, comm, NullLogger<IRaft>.Instance, sendTimeout: TimeSpan.Zero);
+
+        const string Ep = "node-a:8001";
+
+        TaskCompletionSource<bool> gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<bool> entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        comm.SetGate(gate, entered);
+
+        dispatcher.Enqueue(Ep, MakeAppendLogs(Ep, term: 1));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        dispatcher.Enqueue(Ep, MakeVote(Ep));
+
+        // Five times the abandon limit of the test above.
+        await Task.Delay(1500, TestContext.Current.CancellationToken);
+        Assert.Empty(comm.Calls);
+
+        // The send returns: the worker continues, as it always did.
+        gate.TrySetResult(true);
+        dispatcher.Dispose();
+        Assert.Equal(["AppendLogs", "Vote"], DeliveredKinds(comm));
+    }
+
+    /// <summary>
+    /// A send that fails by itself is not an abandon: the worker records the failure as before,
+    /// with no Warning about a blocked sender.
+    /// </summary>
+    [Fact]
+    public async Task SendThatEndsBeforeTheLimit_IsNotAbandoned()
+    {
+        CapturingCommunication comm = new();
+        RecordingLogger logger = new();
+
+        using RaftManager manager = BuildManager();
+        RaftTransportDispatcher dispatcher = new(manager, comm, logger, sendTimeout: TimeSpan.FromSeconds(30));
+
+        const string Ep = "node-a:8001";
+
+        TaskCompletionSource<bool> gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<bool> entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        comm.SetGate(gate, entered);
+
+        dispatcher.Enqueue(Ep, MakeVote(Ep));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        gate.TrySetException(new InvalidOperationException("the peer refused"));
+        dispatcher.Enqueue(Ep, MakeHandshake(Ep));
+
+        Assert.True(await WaitUntilAsync(() => DeliveredKinds(comm).Contains("Handshake"), TimeSpan.FromSeconds(5)));
+        dispatcher.Dispose();
+
+        Assert.Equal(0, logger.Count(LogLevel.Warning, "did not return"));
+        Assert.Equal(1, logger.Count(LogLevel.Error, "the peer refused"));
     }
 }

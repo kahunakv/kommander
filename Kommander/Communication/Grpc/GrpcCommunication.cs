@@ -7,6 +7,7 @@ using Google.Protobuf.Collections;
 using Grpc.Core;
 using Grpc.Net.Client;
 using Kommander.Data;
+using Kommander.Diagnostics;
 using Kommander.Gossip;
 using Microsoft.Extensions.Logging;
 
@@ -102,9 +103,20 @@ public class GrpcCommunication : ICommunication
     /// <param name="node"></param>
     /// <param name="request"></param>
     /// <returns></returns>
+    /// <remarks>
+    /// The call carries <see cref="RaftConfiguration.TransportSendTimeout"/> as its deadline. The
+    /// transport dispatcher awaits this call before it sends anything else to the peer, and a unary
+    /// call with no deadline on a channel that never connects does not return. When the deadline
+    /// passes on a channel that is not Ready, the channel's slot is rebuilt
+    /// (<see cref="SharedChannels.RebuildChannelIfNotReady"/>).
+    /// </remarks>
     public async Task<HandshakeResponse> Handshake(RaftManager manager, RaftNode node, HandshakeRequest request)
     {
-        Rafter.RafterClient client = GetClient(manager, node);
+        string url = GetEndpointUrl(manager, node);
+
+        // The channel is kept, not only its client: a deadline names the channel to rebuild.
+        GrpcChannel channel = SharedChannels.GetChannel(url, GetPoolOptions(manager));
+        Rafter.RafterClient client = clientByChannel.GetValue(channel, static c => new Rafter.RafterClient(c));
 
         GrpcHandshakeRequest handshake = new()
         {
@@ -115,11 +127,29 @@ public class GrpcCommunication : ICommunication
         };
 
         Metadata metadata = BuildAuthMetadata(manager, "/Rafter/Handshake", handshake);
-        GrpcHandshakeResponse response = await client
-            .HandshakeAsync(handshake, new CallOptions(metadata))
-            .ResponseAsync
-            .ConfigureAwait(false);
-        return new(response.NodeId, response.MaxLogId, response.Endpoint);
+        TimeSpan limit = manager.Configuration.GetEffectiveTransportSendTimeout();
+
+        CallOptions options = limit == Timeout.InfiniteTimeSpan
+            ? new CallOptions(metadata)
+            : new CallOptions(metadata, deadline: DateTime.UtcNow + limit);
+
+        try
+        {
+            GrpcHandshakeResponse response = await client
+                .HandshakeAsync(handshake, options)
+                .ResponseAsync
+                .ConfigureAwait(false);
+            return new(response.NodeId, response.MaxLogId, response.Endpoint);
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.DeadlineExceeded && limit != Timeout.InfiniteTimeSpan)
+        {
+            KommanderMetrics.RecordSendTimeout(url, "handshake");
+            SharedChannels.RebuildChannelIfNotReady(
+                url,
+                channel,
+                $"a Handshake on it did not complete in {limit.TotalMilliseconds:F0} ms");
+            throw;
+        }
     }
     
     /// <summary>
@@ -160,7 +190,7 @@ public class GrpcCommunication : ICommunication
         GrpcBatchRequestsRequest batchRequests = new();
         batchRequests.Requests.Add(requestItem);
 
-        await WriteFrameAsync(streaming, batchRequests).ConfigureAwait(false);
+        await WriteFrameAsync(streaming, batchRequests, manager.Configuration.GetEffectiveTransportSendTimeout()).ConfigureAwait(false);
 
         return requestVotesResponse;
     }
@@ -202,7 +232,7 @@ public class GrpcCommunication : ICommunication
         GrpcBatchRequestsRequest batchRequests = new();
         batchRequests.Requests.Add(requestItem);
 
-        await WriteFrameAsync(streaming, batchRequests).ConfigureAwait(false);
+        await WriteFrameAsync(streaming, batchRequests, manager.Configuration.GetEffectiveTransportSendTimeout()).ConfigureAwait(false);
 
         return voteResponse;
     }
@@ -226,10 +256,13 @@ public class GrpcCommunication : ICommunication
             GetStreamingAuthFactory(manager),
             GetPoolOptions(manager));
 
+        TimeSpan sendLimit = manager.Configuration.GetEffectiveTransportSendTimeout();
+
         if (manager.Configuration.GrpcEnableAppendLogsCoalescing)
-            return await AppendLogsCoalesced(streaming, request, manager.Configuration.GrpcAppendLogsMaxCoalesceBatch, manager.Configuration.MaxOutboundBatchBytes);
+            return await AppendLogsCoalesced(streaming, request, manager.Configuration.GrpcAppendLogsMaxCoalesceBatch, manager.Configuration.MaxOutboundBatchBytes, sendLimit);
 
         GrpcAppendLogsRequest appendLogsRequest = GrpcCommunicationPool.RentAppendLogsRequest();
+        bool writeAbandoned = false;
 
         try
         {
@@ -244,11 +277,18 @@ public class GrpcCommunication : ICommunication
             GrpcBatchRequestsRequest batchRequests = new();
             batchRequests.Requests.Add(requestItem);
 
-            await WriteFrameAsync(streaming, batchRequests).ConfigureAwait(false);
+            await WriteFrameAsync(streaming, batchRequests, sendLimit).ConfigureAwait(false);
+        }
+        catch (TransportSendTimeoutException ex) when (ex.WriteAbandoned)
+        {
+            writeAbandoned = true;
+            throw;
         }
         finally
         {
-            GrpcCommunicationPool.Return(appendLogsRequest);
+            // An abandoned write can still serialize the request later: it is not returned.
+            if (!writeAbandoned)
+                GrpcCommunicationPool.Return(appendLogsRequest);
         }
 
         return appendLogsResponse;
@@ -268,26 +308,30 @@ public class GrpcCommunication : ICommunication
     /// </list>
     /// The exception is rethrown unchanged: the dispatcher logs it and the Raft retry paths
     /// re-ship whatever the frame carried.
+    ///
+    /// <para><b>Both waits have a limit</b> (<see cref="RaftConfiguration.TransportSendTimeout"/>,
+    /// passed as <paramref name="limit"/>; <see cref="Timeout.InfiniteTimeSpan"/> turns it off). The
+    /// write is bounded by <see cref="GrpcInterSharedStreaming.WriteWithinLimitAsync"/>, which owns
+    /// the three rules above. The lock is bounded here: a writer that waits behind a stuck write
+    /// would otherwise inherit its stall. The holder's limit started first, so the holder normally
+    /// gives up first and the waiter then writes on the re-opened stream. A waiter that reaches its
+    /// own limit throws a <see cref="TransportSendTimeoutException"/> with <c>WriteAbandoned</c>
+    /// false: it wrote nothing, so it rebuilds nothing.</para>
     /// </summary>
-    private static async Task WriteFrameAsync(GrpcInterSharedStreaming streaming, GrpcBatchRequestsRequest frame)
+    internal static async Task WriteFrameAsync(GrpcInterSharedStreaming streaming, GrpcBatchRequestsRequest frame, TimeSpan limit)
     {
-        await streaming.Semaphore.WaitAsync().ConfigureAwait(false);
+        if (!await streaming.Semaphore.WaitAsync(limit).ConfigureAwait(false))
+        {
+            KommanderMetrics.RecordSendTimeout(streaming.PeerUrl, "lock");
+
+            throw new TransportSendTimeoutException(
+                $"The write lock of a stream to {streaming.PeerUrl} was not free in {limit.TotalMilliseconds:F0} ms: another write holds it. Nothing was written.",
+                writeAbandoned: false);
+        }
 
         try
         {
-            streaming.EnsureHealthy();
-
-            AsyncDuplexStreamingCall<GrpcBatchRequestsRequest, GrpcBatchRequestsResponse> call = streaming.Streaming;
-
-            try
-            {
-                await call.RequestStream.WriteAsync(frame).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                streaming.MarkFaultedAfterWriteFailure(call, ex);
-                throw;
-            }
+            await streaming.WriteWithinLimitAsync(frame, limit).ConfigureAwait(false);
         }
         finally
         {
@@ -303,7 +347,8 @@ public class GrpcCommunication : ICommunication
         GrpcInterSharedStreaming streaming,
         AppendLogsRequest request,
         int maxBatch,
-        long maxBatchBytes)
+        long maxBatchBytes,
+        TimeSpan sendLimit)
     {
         // Bound the pending queue. A non-flusher enqueues and returns immediately, so the
         // dispatcher's await gives NO backpressure on this path: while one flusher sits in a
@@ -326,30 +371,15 @@ public class GrpcCommunication : ICommunication
             AppendLogs = appendLogsRequest
         };
 
-        // Static write delegate with the stream holder as explicit state: the previous
-        // `async b => ...` lambda captured `streaming` and allocated a closure per append.
+        // Static write delegate with the stream holder and the send limit as explicit state: the
+        // previous `async b => ...` lambda captured `streaming` and allocated a closure per append.
+        // The flusher holds the slot's semaphore here (FlushCoalesced acquired it), so this is the
+        // same write discipline, and the same time limit, as WriteFrameAsync.
         await FlushCoalesced(
             streaming.Pending,
             streaming.Semaphore,
-            streaming,
-            static async (s, b) =>
-            {
-                // The flusher holds the slot's semaphore here (FlushCoalesced acquired it), so this
-                // is the same write discipline as WriteFrameAsync: repair a flagged fault under the
-                // lock, then report a failure against the call that was actually written to.
-                s.EnsureHealthy();
-                AsyncDuplexStreamingCall<GrpcBatchRequestsRequest, GrpcBatchRequestsResponse> call = s.Streaming;
-
-                try
-                {
-                    await call.RequestStream.WriteAsync(b);
-                }
-                catch (Exception ex)
-                {
-                    s.MarkFaultedAfterWriteFailure(call, ex);
-                    throw;
-                }
-            },
+            (Streaming: streaming, Limit: sendLimit),
+            static (s, b) => s.Streaming.WriteWithinLimitAsync(b, s.Limit),
             maxBatch,
             new(requestItem, appendLogsRequest),
             maxBatchBytes);
@@ -381,6 +411,9 @@ public class GrpcCommunication : ICommunication
     /// <b>Pool ownership:</b> the flusher returns all <see cref="GrpcAppendLogsRequest"/>
     /// objects it drains via <see cref="GrpcCommunicationPool.Return(GrpcAppendLogsRequest)"/>.
     /// Non-flushers must NOT return their own rented object — ownership transfers to the queue.
+    /// The one exception: when <paramref name="write"/> throws a
+    /// <see cref="TransportSendTimeoutException"/> with <c>WriteAbandoned</c>, the flusher returns
+    /// nothing, because the abandoned write can still read the frame.
     /// </para>
     /// <para>
     /// <b>Fire-and-forget semantics:</b> an item that lands in the queue in the narrow window
@@ -437,6 +470,7 @@ public class GrpcCommunication : ICommunication
         // Pre-sized to the batch cap: starting at capacity 0 costs ~9 growth reallocations
         // per flush cycle when the backlog reaches maxBatch (default 256).
         List<GrpcAppendLogsRequest> toReturn = new(maxBatch);
+        bool writeAbandoned = false;
         try
         {
             // An item dequeued for a frame it did not fit in is carried into the next frame; it
@@ -484,11 +518,24 @@ public class GrpcCommunication : ICommunication
             }
             while (hasCarry || !pending.IsEmpty);
         }
+        catch (TransportSendTimeoutException ex) when (ex.WriteAbandoned)
+        {
+            writeAbandoned = true;
+            throw;
+        }
         finally
         {
             semaphore.Release();
-            foreach (GrpcAppendLogsRequest r in toReturn)
-                GrpcCommunicationPool.Return(r);
+
+            // A write given up at the send limit can still serialize its frame later, so the
+            // requests of this flush are left to the garbage collector. The list also holds the
+            // requests of the frames that were written before it; they are dropped with it, which
+            // is always safe. An item carried over for a next frame is lost with the flush too.
+            if (!writeAbandoned)
+            {
+                foreach (GrpcAppendLogsRequest r in toReturn)
+                    GrpcCommunicationPool.Return(r);
+            }
         }
     }
 
@@ -530,6 +577,7 @@ public class GrpcCommunication : ICommunication
             GetPoolOptions(manager));
 
         GrpcCompleteAppendLogsRequest completeAppendLogsRequest = GrpcCommunicationPool.RentCompleteAppendLogsRequest();
+        bool writeAbandoned = false;
 
         try
         {
@@ -556,11 +604,18 @@ public class GrpcCommunication : ICommunication
             GrpcBatchRequestsRequest batchRequests = new();
             batchRequests.Requests.Add(requestItem);
 
-            await WriteFrameAsync(streaming, batchRequests).ConfigureAwait(false);
+            await WriteFrameAsync(streaming, batchRequests, manager.Configuration.GetEffectiveTransportSendTimeout()).ConfigureAwait(false);
+        }
+        catch (TransportSendTimeoutException ex) when (ex.WriteAbandoned)
+        {
+            writeAbandoned = true;
+            throw;
         }
         finally
         {
-            GrpcCommunicationPool.Return(completeAppendLogsRequest);
+            // An abandoned write can still serialize the request later: it is not returned.
+            if (!writeAbandoned)
+                GrpcCommunicationPool.Return(completeAppendLogsRequest);
         }
 
         return completeAppendLogsResponse;
@@ -610,7 +665,7 @@ public class GrpcCommunication : ICommunication
         // A write failure on this path used to leave the slot unflagged: the dispatcher logged the
         // completed-call error and the next frame hit the same dead stream until the response
         // drain noticed. WriteFrameAsync flags it at once.
-        await WriteFrameAsync(streaming, batchRequests).ConfigureAwait(false);
+        await WriteFrameAsync(streaming, batchRequests, manager.Configuration.GetEffectiveTransportSendTimeout()).ConfigureAwait(false);
 
         // Return the rented wire children only after WriteAsync completed — the serializer may
         // read them until then. On a failed write the objects are simply collected (a pool drop

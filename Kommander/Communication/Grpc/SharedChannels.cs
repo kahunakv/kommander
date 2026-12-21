@@ -9,6 +9,7 @@ using System.Security.Cryptography.X509Certificates;
 using Grpc.Core;
 using Kommander.Diagnostics;
 using Microsoft.Extensions.Logging;
+using TransportSendTimeoutException = Kommander.Communication.TransportSendTimeoutException;
 
 namespace Kommander.Communication.Grpc;
 
@@ -44,6 +45,13 @@ public sealed class GrpcInterSharedStreaming
     private long lastFaultLogMs;
     private long suppressedFaults;
 
+    /// <summary>
+    /// The pooled channel slot this stream opens its calls on; null for a stream built outside the
+    /// pool (a test with its own call factory). Set once, when the pool binds the two, before the
+    /// stream is handed to a writer.
+    /// </summary>
+    private volatile SharedChannels.ChannelSlot? slot;
+
     public SemaphoreSlim Semaphore { get; } = new(1, 1);
 
     /// <summary>
@@ -69,12 +77,152 @@ public sealed class GrpcInterSharedStreaming
         _ = ListenForEvents(streaming);
     }
 
+    /// <summary>Names the pooled channel slot a write timeout on this stream rebuilds.</summary>
+    internal void BindSlot(SharedChannels.ChannelSlot channelSlot) => slot = channelSlot;
+
+    /// <summary>The peer URL of the bound slot, for a metric tag or a message; <c>unpooled</c> without one.</summary>
+    internal string PeerUrl => slot?.Url ?? "unpooled";
+
     /// <summary>
     /// Flags the current stream as faulted so the next <see cref="EnsureHealthy"/> recreates it.
     /// Safe to call from any thread. Writers inside this assembly use
     /// <see cref="MarkFaultedAfterWriteFailure"/>, which also knows which call failed and why.
     /// </summary>
     public void MarkFaulted() => faulted = true;
+
+    /// <summary>
+    /// Writes one frame on the slot's current call and gives the write up when it is still in
+    /// flight after <paramref name="limit"/>. <b>The caller holds <see cref="Semaphore"/>.</b>
+    ///
+    /// <para><b>Why a limit.</b> A gRPC stream write has no deadline of its own. It waits for the
+    /// HTTP request to start and for flow-control credit, and on a channel that never connects it
+    /// waits without end: the writer keeps the stream's lock, the transport dispatcher keeps
+    /// awaiting the writer, and every Raft message to that peer stops with nothing in the log
+    /// (Kahuna nightly, Kommander 1.16.13: one directed link silent for the rest of the run after a
+    /// network partition healed). The limit is applied on this side, with a timer, and not by
+    /// handing gRPC a cancellation token: the state that held the write is not known, so the
+    /// bound must not depend on the library honouring a cancellation in that state.</para>
+    ///
+    /// <para><b>At the limit</b> (see <see cref="AbandonWrite"/>) the write is left in flight, the
+    /// call is disposed, the pooled channel under it is rebuilt and a
+    /// <see cref="TransportSendTimeoutException"/> with <c>WriteAbandoned</c> is thrown. gRPC
+    /// refuses a second write on a call while one is in progress, so the call cannot be kept.</para>
+    ///
+    /// <para>The three write rules that every writer relied on stay here, in one place: a fault
+    /// flagged after the pool handed the slot out is repaired before the write, under the caller's
+    /// lock; a failure is reported against the call that was written to; and a frame this side's
+    /// own <c>MaxSendMessageSize</c> refuses leaves the stream in place
+    /// (<see cref="MarkFaultedAfterWriteFailure"/>).</para>
+    ///
+    /// <para>Not an <see langword="async"/> method: a write that completes at once returns its own
+    /// task, so the common case pays for no timer and no state machine.</para>
+    /// </summary>
+    internal Task WriteWithinLimitAsync(GrpcBatchRequestsRequest frame, TimeSpan limit)
+    {
+        EnsureHealthy();
+
+        AsyncDuplexStreamingCall<GrpcBatchRequestsRequest, GrpcBatchRequestsResponse> call = streaming;
+        GrpcChannel? channel = slot?.Channel;
+        Task write;
+
+        try
+        {
+            write = call.RequestStream.WriteAsync(frame);
+        }
+        catch (Exception ex)
+        {
+            MarkFaultedAfterWriteFailure(call, ex);
+            throw;
+        }
+
+        if (write.IsCompletedSuccessfully)
+            return write;
+
+        return AwaitWriteAsync(call, channel, write, limit);
+    }
+
+    private async Task AwaitWriteAsync(
+        AsyncDuplexStreamingCall<GrpcBatchRequestsRequest, GrpcBatchRequestsResponse> call,
+        GrpcChannel? channel,
+        Task write,
+        TimeSpan limit)
+    {
+        try
+        {
+            // Timeout.InfiniteTimeSpan returns the write task itself: no timer when the limit is off.
+            await write.WaitAsync(limit).ConfigureAwait(false);
+        }
+        catch (TimeoutException) when (!write.IsCompleted)
+        {
+            throw AbandonWrite(call, channel, write, limit);
+        }
+        catch (TimeoutException) when (write.IsCompletedSuccessfully)
+        {
+            // The write and the timer ended together and the timer was read first. The frame is sent.
+        }
+        catch (Exception ex)
+        {
+            // When the timer and a failed write ended together, the exception here is the timer's:
+            // this read observes the write's own fault, which nothing else awaits.
+            _ = write.Exception;
+
+            MarkFaultedAfterWriteFailure(call, ex);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Gives up a write that reached the limit and returns the exception for the caller to throw.
+    /// In order: the write's later fault is observed (nobody awaits it now, and an unobserved fault
+    /// is re-raised on the finalizer thread); the channel states are read, before the rebuild
+    /// changes them, because they are the only evidence of what held the write; the call is flagged;
+    /// the channel slot is rebuilt, which disposes the stale channel with its calls; and the stream
+    /// is re-opened at once, so the stuck call is disposed here and not at some later hand-out.
+    ///
+    /// <para>The rebuild is unconditional on the channel state. A new stream on the same channel
+    /// helps only when the channel is healthy, and a write that waited this long says it is not, or
+    /// that the peer does not read. In the second case the rebuild is churn at most once per limit:
+    /// a paused peer accepts the new connection and stalls it the same way.</para>
+    /// </summary>
+    private TransportSendTimeoutException AbandonWrite(
+        AsyncDuplexStreamingCall<GrpcBatchRequestsRequest, GrpcBatchRequestsResponse> call,
+        GrpcChannel? channel,
+        Task write,
+        TimeSpan limit)
+    {
+        _ = write.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+        SharedChannels.ChannelSlot? channelSlot = slot;
+        string peer = PeerUrl;
+        string channels = channelSlot is null ? "not pooled" : SharedChannels.DescribeChannelHealth(channelSlot.Url);
+
+        FlagFaulted(call);
+
+        bool rebuilt = channelSlot is not null && channel is not null && SharedChannels.RebuildAfterSendTimeout(
+            channelSlot,
+            channel,
+            $"a write on its stream did not complete in {limit.TotalMilliseconds:F0} ms (channels before the rebuild: {channels})");
+
+        try
+        {
+            EnsureHealthy();
+        }
+        catch
+        {
+            // The slot stays flagged; the next hand-out tries the re-open again.
+        }
+
+        KommanderMetrics.RecordSendTimeout(peer, "write");
+
+        return new TransportSendTimeoutException(
+            $"A write on the stream of channel {channelSlot?.Index ?? -1} to {peer} did not complete in {limit.TotalMilliseconds:F0} ms. " +
+            $"The write is abandoned and the stream is re-opened{(rebuilt ? " on a rebuilt channel" : "")}. Channels before: {channels}",
+            writeAbandoned: true);
+    }
 
     /// <summary>
     /// Flags the slot after a <c>WriteAsync</c> on <paramref name="call"/> threw
@@ -281,7 +429,9 @@ public readonly record struct PeerChannelHealth(int Slot, ConnectivityState Stat
 /// Provides utilities for managing and retrieving shared gRPC channels and streamings.
 ///
 /// <para><b>A channel is not for life.</b> Every pooled channel has a watchdog that rebuilds it
-/// when its connect loop dies (<see cref="ChannelConnectivityWatchdog"/>): the channel is
+/// when its connect loop dies (<see cref="ChannelConnectivityWatchdog"/>), and a sender rebuilds it
+/// when a write on its stream does not complete in <see cref="RaftConfiguration.TransportSendTimeout"/>
+/// (<see cref="GrpcInterSharedStreaming.WriteWithinLimitAsync"/>): the channel is
 /// disposed, a new one takes its slot, and the duplex stream bound to the slot re-opens on it.
 /// Callers therefore hold slots and streams, not channels: <see cref="GetChannel(string, RaftTransportSecurityOptions?)"/>
 /// resolves the slot's current channel on every call, and <see cref="GetAllChannels(string, RaftTransportSecurityOptions?)"/>
@@ -322,8 +472,15 @@ public static class SharedChannels
 
         public long Rebuilds => Interlocked.Read(ref rebuilds);
 
-        /// <summary>Binds the stream that re-opens its duplex call on this slot's channel, so a rebuild can flag it.</summary>
-        public void BindStreaming(GrpcInterSharedStreaming slotStreaming) => streaming = slotStreaming;
+        /// <summary>
+        /// Binds the stream that re-opens its duplex call on this slot's channel, in the two
+        /// directions: a rebuild flags the stream, and a write timeout on the stream rebuilds the slot.
+        /// </summary>
+        public void BindStreaming(GrpcInterSharedStreaming slotStreaming)
+        {
+            streaming = slotStreaming;
+            slotStreaming.BindSlot(this);
+        }
 
         /// <summary>
         /// Installs <paramref name="fresh"/> if <paramref name="stale"/> is still the slot's channel;
@@ -576,7 +733,8 @@ public static class SharedChannels
     ///
     /// <para>Pinning to one slot is also why a stuck channel in that slot stopped a peer's whole
     /// replication while round-robin traffic to it still partly flowed (1.13.3 inst3): the slot's
-    /// watchdog rebuild is what bounds that outage now.</para>
+    /// watchdog rebuild and the write limit of <see cref="GrpcInterSharedStreaming.WriteWithinLimitAsync"/>
+    /// are what bound that outage now.</para>
     /// </summary>
     internal static GrpcInterSharedStreaming GetOrderedStreaming(string url, Func<Metadata?>? metadataFactory, GrpcChannelPoolOptions opts)
     {
@@ -651,6 +809,35 @@ public static class SharedChannels
             health[i] = new PeerChannelHealth(i, ReadState(slots[i].Channel), slots[i].Rebuilds);
 
         return health;
+    }
+
+    /// <summary>
+    /// The pooled channels to <paramref name="url"/> on one line, for a log line or an exception
+    /// message: <c>[0:Ready, 1:Connecting (2 rebuilds), ...]</c>, or <c>no pool</c>. The channel
+    /// state at the moment a send is given up is the evidence that names what held it.
+    /// </summary>
+    internal static string DescribeChannelHealth(string url)
+    {
+        IReadOnlyList<PeerChannelHealth> health = GetChannelHealth(url);
+
+        if (health.Count == 0)
+            return "no pool";
+
+        global::System.Text.StringBuilder sb = new(16 * health.Count);
+        sb.Append('[');
+
+        for (int i = 0; i < health.Count; i++)
+        {
+            if (i > 0)
+                sb.Append(", ");
+
+            sb.Append(health[i].Slot).Append(':').Append(health[i].State);
+
+            if (health[i].Rebuilds > 0)
+                sb.Append(" (").Append(health[i].Rebuilds).Append(health[i].Rebuilds == 1 ? " rebuild)" : " rebuilds)");
+        }
+
+        return sb.Append(']').ToString();
     }
 
     /// <summary>
@@ -942,6 +1129,40 @@ public static class SharedChannels
 
         ChannelSlot slot = slots[slotIndex];
         return Rebuild(slot, slot.Channel, reason);
+    }
+
+    /// <summary>
+    /// Rebuilds <paramref name="slot"/> because a write on its stream reached the send limit while
+    /// <paramref name="stale"/> was its channel. Returns false when the slot holds another channel
+    /// by now (the watchdog, or another sender, rebuilt it first).
+    /// </summary>
+    internal static bool RebuildAfterSendTimeout(ChannelSlot slot, GrpcChannel stale, string reason) =>
+        Rebuild(slot, stale, reason);
+
+    /// <summary>
+    /// Rebuilds the slot of <paramref name="url"/>'s pool that holds <paramref name="channel"/>, if
+    /// that channel is not <see cref="ConnectivityState.Ready"/>. For a unary call that reached its
+    /// deadline: a channel that is Ready carried the call to a peer that was slow to answer, and is
+    /// kept; a channel that could not become Ready for a whole deadline while a call waited on it is
+    /// the state the watchdog does not see (it rebuilds only from TransientFailure), and no later
+    /// call on it does better. Returns true when a rebuild was applied.
+    /// </summary>
+    internal static bool RebuildChannelIfNotReady(string url, GrpcChannel channel, string reason)
+    {
+        if (!channels.TryGetValue(NormalizeUrl(url), out UrlPool<ChannelSlot>? pool) || !pool.Slots.IsValueCreated)
+            return false;
+
+        foreach (ChannelSlot slot in pool.Slots.Value)
+        {
+            if (!ReferenceEquals(slot.Channel, channel))
+                continue;
+
+            ConnectivityState state = ReadState(channel);
+
+            return state != ConnectivityState.Ready && Rebuild(slot, channel, $"{reason} (channel state {state})");
+        }
+
+        return false;
     }
 
     /// <summary>

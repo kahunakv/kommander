@@ -165,6 +165,9 @@ public static class RaftSafetyOptionAudit
         [nameof(RaftConfiguration.MaxOutboundQueueBytesPerPeer)] = RaftOptionKind.Liveness,
         [nameof(RaftConfiguration.MaxOutboundBatchBytes)] = RaftOptionKind.Liveness,
         [nameof(RaftConfiguration.GrpcMaxMessageBytes)] = RaftOptionKind.Liveness,
+        // Liveness: a frame dropped at the limit is re-sent by the Raft retry paths. No value can
+        // make a node acknowledge a write that is not durable.
+        [nameof(RaftConfiguration.TransportSendTimeout)] = RaftOptionKind.Liveness,
         [nameof(RaftConfiguration.EnableSharedExecutorPool)] = RaftOptionKind.Performance,
         [nameof(RaftConfiguration.PartitionExecutorPoolSize)] = RaftOptionKind.Performance,
         [nameof(RaftConfiguration.IdleWorkerMaxSpinBeforePark)] = RaftOptionKind.Performance,

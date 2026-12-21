@@ -771,7 +771,8 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
             Logger,
             configuration.MaxOutboundQueueBytesPerPeer,
             configuration.MaxOutboundBatchBytes,
-            manualExecution: !configuration.EnableInternalSchedulingThreads);
+            manualExecution: !configuration.EnableInternalSchedulingThreads,
+            sendTimeout: configuration.TransportSendTimeout);
 
         rpcRouter = new RaftRpcRouter(
             this,

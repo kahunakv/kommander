@@ -267,6 +267,38 @@ public class TestRaftConfigurationValidation
         Assert.Contains("MaxBackfillBytesPerRound", ex.Message);
     }
 
+    // ── Transport send limit ─────────────────────────────────────────────────
+
+    [Fact]
+    public void Validate_DefaultTransportSendTimeout_IsAboveTheChannelConnectBudget()
+    {
+        RaftConfiguration cfg = new();
+
+        // A pooled channel gives one connect attempt 10 s. The limit sits above it, so an attempt
+        // to a dead peer ends with the library's own error and the limit fires only when the
+        // library does not end the call.
+        Assert.True(cfg.TransportSendTimeout > TimeSpan.FromSeconds(10));
+        Assert.Equal(cfg.TransportSendTimeout, cfg.GetEffectiveTransportSendTimeout());
+        cfg.Validate();
+    }
+
+    [Fact]
+    public void Validate_ZeroTransportSendTimeout_TurnsTheLimitOff()
+    {
+        RaftConfiguration cfg = new() { TransportSendTimeout = TimeSpan.Zero };
+
+        cfg.Validate();
+        Assert.Equal(Timeout.InfiniteTimeSpan, cfg.GetEffectiveTransportSendTimeout());
+    }
+
+    [Fact]
+    public void Validate_NegativeTransportSendTimeout_Throws()
+    {
+        RaftConfiguration cfg = new() { TransportSendTimeout = TimeSpan.FromSeconds(-1) };
+        RaftException ex = Assert.Throws<RaftException>(cfg.Validate);
+        Assert.Contains("TransportSendTimeout", ex.Message);
+    }
+
     // ── Check-quorum window must stay below the election timeout ─────────────
 
     [Fact]
