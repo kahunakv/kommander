@@ -70,7 +70,9 @@ public sealed class TestConsumerCluster
         // time, with the simulated clock frozen.
         bool endedWhileFrozen = await cluster.DriveWithoutTimeAsync(stranded, rounds: 300, cancellationToken);
 
-        Assert.False(endedWhileFrozen, $"The proposal ended with the clock frozen: {(stranded.IsCompleted ? stranded.Result.Status : default)}.");
+        if (endedWhileFrozen)
+            Assert.Fail($"The proposal ended with the clock frozen: {(await stranded).Status}.");
+
         Assert.Equal(frozenAt, cluster.Clock.LogicalMilliseconds);
         Assert.True(cluster.Clock.PendingDelayCount > 0, "No wait of the proposal path is pending on the simulated clock.");
 
