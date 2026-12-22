@@ -95,12 +95,13 @@ public sealed class TestPhantomPeerPreVote
 
     /// <summary>
     /// The correct implementation, mirroring what Kahuna's <c>EmbeddedRaftCommunication</c> should
-    /// do after the fix. Two behaviours are required:
+    /// do after the fix. Three behaviours are required:
     /// <list type="bullet">
     ///   <item><see cref="RequestVotes"/> propagates <see cref="RequestVotesRequest.PreVote"/> so
     ///   pre-vote grants reach <c>ReceivedVoteAsync(preVote: true)</c> and are tallied.</item>
     ///   <item><see cref="AppendLogs"/> calls <c>manager.CompleteAppendLogs</c> to ACK log entries
     ///   so that the leader can reach commit quorum for the initial partition-map proposal.</item>
+    ///   <item><see cref="BatchRequests"/> answers each message in the batch as if it came alone.</item>
     /// </list>
     /// Internal, not private: <see cref="TestPlaceholderVoterLeave"/> builds the same standalone
     /// topology and needs witnesses that answer the same way.
@@ -146,7 +147,25 @@ public sealed class TestPhantomPeerPreVote
         }
 
         public Task<CompleteAppendLogsResponse> CompleteAppendLogs(RaftManager manager, RaftNode node, CompleteAppendLogsRequest request) => s_completeAppendLogs;
-        public Task<BatchRequestsResponse> BatchRequests(RaftManager manager, RaftNode node, BatchRequestsRequest request) => Task.FromResult(new BatchRequestsResponse());
+
+        /// <summary>
+        /// The sender puts messages for one peer in a batch when more than one is waiting. A witness that
+        /// drops the batch gives no ack for its appends, and the leader then steps down on check-quorum
+        /// at a random time.
+        /// </summary>
+        public async Task<BatchRequestsResponse> BatchRequests(RaftManager manager, RaftNode node, BatchRequestsRequest request)
+        {
+            foreach (BatchRequestsRequestItem item in request.Requests ?? [])
+            {
+                if (item.AppendLogs is not null)
+                    await AppendLogs(manager, node, item.AppendLogs);
+                else if (item.RequestVotes is not null)
+                    await RequestVotes(manager, node, item.RequestVotes);
+            }
+
+            return new BatchRequestsResponse();
+        }
+
         public Task<JoinResponse> SendJoin(RaftManager manager, RaftNode node, JoinRequest request) => Task.FromResult(new JoinResponse(false));
         public Task<LeaveResponse> SendLeave(RaftManager manager, RaftNode node, LeaveRequest request, CancellationToken cancellationToken = default) => Task.FromResult(new LeaveResponse(false));
         public Task<SetMemberRoleResponse> SendSetMemberRole(RaftManager manager, RaftNode node, SetMemberRoleRequest request, CancellationToken cancellationToken = default) => Task.FromResult(new SetMemberRoleResponse(false, Status: RaftOperationStatus.Errored));
