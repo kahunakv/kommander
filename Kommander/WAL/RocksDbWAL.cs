@@ -415,6 +415,24 @@ public class RocksDbWAL : IWAL, IDisposable
         // next log the engine closes, and untracked logs are simply not verified.
         Native.Instance.rocksdb_options_set_track_and_verify_wals_in_manifest(dbOptions.Handle, 1);
 
+        // One MANIFEST record for each older log, not one for each synced write. A full memtable starts
+        // a new log, and the older log stays open until its rows are in an SST. With a merge quorum of
+        // two that is one whole memtable later. Every synced write syncs all the logs in the engine's
+        // sync list, and records each older one in the MANIFEST with an fsync of its own. By default the
+        // engine removes an older log from that list only after something closed the file, and a synced
+        // write does not close it. The same record then went out with every synced write: three fsyncs
+        // in place of two for about half of all log bytes, and a Raft round 1.7 times as long.
+        //
+        // With this option the engine removes an older log when its recorded size is its full size. The
+        // first synced write after the new log starts does that. The protection above does not change,
+        // because the record is the same and the older log gets no more rows.
+        //
+        // The other effect of the option is that a RocksDB checkpoint can link a log that is still open
+        // for write, which some file systems do not support. This WAL takes no RocksDB checkpoint.
+        // RocksDB marks the option as deprecated. If a later version removes it, the binding call below
+        // does not compile, and TestRocksDbClosedLogTracking shows if the replacement is correct.
+        Native.Instance.rocksdb_options_set_background_close_inactive_wals(dbOptions.Handle, 1);
+
         // Bound on the alive write-ahead logs. Without it a column family that never fills its
         // memtable (a trickle shard) pins every log written after its first unflushed row until
         // the process exits — see RocksDbWalTuning.MaxTotalWalSizeFlushUnits for the measurement
@@ -1676,6 +1694,19 @@ public class RocksDbWAL : IWAL, IDisposable
 
         for (int i = 0; i < MaxShards; i++)
             Native.Instance.rocksdb_flush_cf(db.Handle, flushOptions.Handle, db.GetColumnFamily("shard" + i).Handle);
+    }
+
+    /// <summary>
+    /// Test-only: creates a RocksDB checkpoint of the engine at <paramref name="directory"/> without a
+    /// memtable flush, so the checkpoint must take its rows from the write-ahead logs. Kommander takes
+    /// no engine checkpoint in production. The seam proves that a checkpoint stays correct while an
+    /// older log is open.
+    /// </summary>
+    internal void CreateCheckpointForTesting(string directory)
+    {
+        using EngineLease lease = AcquireEngine();
+        using Checkpoint checkpoint = db.Checkpoint();
+        checkpoint.Save(directory, ulong.MaxValue);
     }
 
     /// <summary>
