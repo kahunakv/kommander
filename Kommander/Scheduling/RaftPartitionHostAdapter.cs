@@ -119,6 +119,15 @@ internal sealed class RaftPartitionHostAdapter : Scheduling.IRaftPartitionHost
 
     public bool IsStopped => manager.IsDisposed;
 
+    public bool IsClockOutOfLine => manager.ClockMonitor.OutOfLine;
+
+    public bool IsClockLimitSuspended => manager.ClockMonitor.IsLimitSuspended();
+
+    public bool PeerClockForbidsLeading(string endpoint) => manager.ClockMonitor.CannotLeadUnderLimit(endpoint);
+
+    public void NoteClockRefusal(string endpoint, string messageType, long leadMs) =>
+        manager.ClockMonitor.NoteRefusal(endpoint, messageType, leadMs);
+
     public Task<SnapshotResponse> QuerySnapshotInstallAsync(RaftNode node, SnapshotRequest query, CancellationToken ct) =>
         manager.Communication.SendInstallSnapshot(manager, node, query, ct);
 

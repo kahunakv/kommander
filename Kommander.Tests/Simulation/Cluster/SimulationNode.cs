@@ -34,6 +34,7 @@ public sealed class SimulationNode : IAsyncDisposable
         RaftManager manager,
         IWAL wal,
         SimulatedPartitionStateTransfer stateTransfer,
+        SimulatedWallClock wallClock,
         Trace.WalTraceRecorder? walTrace,
         SimulationClusterOptions options,
         VirtualTickSource clock,
@@ -47,6 +48,7 @@ public sealed class SimulationNode : IAsyncDisposable
         Wal = wal;
         SimulatedWal = wal as SimulatedWAL;
         StateTransfer = stateTransfer;
+        WallClock = wallClock;
         this.options = options;
         this.clock = clock;
         this.transport = transport;
@@ -63,13 +65,6 @@ public sealed class SimulationNode : IAsyncDisposable
     private readonly VirtualTickSource clock;
     private readonly SimulatedTransport transport;
     private readonly ILogger<IRaft> logger;
-
-    /// <summary>
-    /// Unix-millisecond epoch the simulated hybrid logical clock counts from. 2026-01-01, chosen
-    /// only because it is far from zero: a hybrid logical clock rejects a non-positive physical
-    /// component, and a value near zero would leave no room for the counter arithmetic.
-    /// </summary>
-    private const long SimulatedEpochMilliseconds = 1_767_225_600_000;
 
     /// <summary>
     /// The <see cref="RaftConfiguration.SnapshotTransferStepTimeout"/> every simulated node uses.
@@ -109,6 +104,18 @@ public sealed class SimulationNode : IAsyncDisposable
     /// the hang fault, because the process that owned the hung call is gone.</para>
     /// </summary>
     public SimulatedPartitionStateTransfer StateTransfer { get; }
+
+    /// <summary>
+    /// This node's wall clock, and the handle a scenario moves it with. One instance for the life of the
+    /// node: a restart keeps the offset, because the clock belongs to the machine.
+    /// </summary>
+    public SimulatedWallClock WallClock { get; }
+
+    /// <summary>
+    /// How far this node's hybrid logical clock leads its own wall clock, in milliseconds. 0 when the
+    /// node has no live manager.
+    /// </summary>
+    public long HlcLeadMilliseconds => HasLiveManager ? Manager.ClockMonitor.HlcLeadMs : 0;
 
     /// <summary>
     /// This node's write-ahead trace, or null unless <see cref="SimulationClusterOptions.RecordWalTrace"/>
@@ -166,9 +173,16 @@ public sealed class SimulationNode : IAsyncDisposable
 
         Trace.WalTraceRecorder? walTrace = options.RecordWalTrace ? new Trace.WalTraceRecorder(endpoint) : null;
 
-        RaftManager manager = BuildManager(nodeIndex, options, clock, transport, logger, wal, stateTransfer, walTrace);
+        // Driven mode always reads simulated time: the hybrid logical clock is the last thing in a node
+        // that would otherwise read the wall clock on its own, and its value reaches log entries and
+        // freshness gates, so leaving it real would keep a run irreproducible however carefully the rest
+        // was driven.
+        SimulatedWallClock wallClock = new(clock, simulated: options.DrivenScheduling || options.SimulateWallClock);
 
-        return new SimulationNode(nodeIndex, endpoint, manager, wal, stateTransfer, walTrace, options, clock, transport, logger);
+        RaftManager manager = BuildManager(nodeIndex, options, clock, transport, logger, wal, stateTransfer, wallClock, walTrace);
+
+        return new SimulationNode(
+            nodeIndex, endpoint, manager, wal, stateTransfer, wallClock, walTrace, options, clock, transport, logger);
     }
 
     /// <summary>
@@ -183,6 +197,7 @@ public sealed class SimulationNode : IAsyncDisposable
         ILogger<IRaft> logger,
         IWAL wal,
         SimulatedPartitionStateTransfer stateTransfer,
+        SimulatedWallClock wallClock,
         Trace.WalTraceRecorder? walTrace)
     {
         List<RaftNode> peers = [];
@@ -263,14 +278,8 @@ public sealed class SimulationNode : IAsyncDisposable
             new StaticDiscovery(peers),
             wal,
             transport,
-            // In driven mode the hybrid logical clock reads simulated time too. It is the last
-            // thing in a node that would otherwise read the wall clock on its own, and its value
-            // reaches log entries and freshness gates, so leaving it real would keep a run
-            // irreproducible however carefully the rest was driven. The epoch is arbitrary and
-            // fixed: only the difference between readings matters.
-            options.DrivenScheduling
-                ? new HybridLogicalClock(() => SimulatedEpochMilliseconds + clock.LogicalMilliseconds)
-                : new HybridLogicalClock(),
+            // Each node reads its own wall clock, so a scenario can move one of them.
+            new HybridLogicalClock(() => wallClock.NowMilliseconds),
             logger);
 
         // Every node can serve and receive a whole-partition state transfer. Without this the
@@ -481,7 +490,7 @@ public sealed class SimulationNode : IAsyncDisposable
         if (LifecycleStatus == SimulationNodeLifecycleStatus.Running)
             throw new InvalidOperationException($"{Endpoint} is already running.");
 
-        Manager = BuildManager(NodeIndex, options, clock, transport, logger, Wal, StateTransfer, WalTrace);
+        Manager = BuildManager(NodeIndex, options, clock, transport, logger, Wal, StateTransfer, WallClock, WalTrace);
         transport.ThawEndpoint(Endpoint);
         transport.MarkUp(Endpoint);
     }

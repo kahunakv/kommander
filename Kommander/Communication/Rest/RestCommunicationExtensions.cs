@@ -253,7 +253,7 @@ public static class RestCommunicationExtensions
                 return new WirePingResponse(false, 0);
 
             Gossip.PingResponse resp = manager.ReceivePing(new Gossip.PingRequest(request.SenderEndpoint));
-            return new WirePingResponse(resp.Alive, resp.Incarnation);
+            return new WirePingResponse(resp.Alive, resp.Incarnation) { PhysicalTimeMs = resp.PhysicalTimeMs, HlcTimeMs = resp.HlcTimeMs };
         });
 
         app.MapPost($"{RaftRoutePrefix}/ping-req", async (WirePingReqRequest request, IRaft raft, HttpContext httpContext) =>

@@ -87,6 +87,7 @@ public sealed class TestRaftSafetyOptionAudit
         // two-leader window behind lost acknowledged writes, so leaving it off is a chosen deviation.
         Assert.DoesNotContain(deviations, d => d.Option == nameof(RaftConfiguration.EnableCheckQuorum));
         Assert.Contains(deviations, d => d.Option == nameof(RaftConfiguration.ApplicationDurabilityProvider));
+        Assert.DoesNotContain(deviations, d => d.Option == nameof(RaftConfiguration.MaxClockOffset));
         Assert.Contains(deviations, d => d.Option == "TransportSecurity.NodeAuthenticationMode");
     }
 
@@ -99,6 +100,7 @@ public sealed class TestRaftSafetyOptionAudit
             Port = 8001,
             BackfillEnabled = false,
             EnableCheckQuorum = false,
+            MaxClockOffset = TimeSpan.Zero,
             AllowLegacySnapshotSenders = true,
             SnapshotRescueMaxConsecutiveCycles = 0,
             CompactionLiveReplicaLagBudget = 0,
@@ -115,6 +117,7 @@ public sealed class TestRaftSafetyOptionAudit
             "TransportSecurity.AllowInsecureCertificateValidation",
             nameof(RaftConfiguration.AllowLegacySnapshotSenders),
             nameof(RaftConfiguration.EnableCheckQuorum),
+            nameof(RaftConfiguration.MaxClockOffset),
             nameof(RaftConfiguration.BackfillEnabled),
             nameof(RaftConfiguration.SnapshotRescueMaxConsecutiveCycles),
             nameof(RaftConfiguration.CompactionLiveReplicaLagBudget),

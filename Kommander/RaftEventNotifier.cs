@@ -25,6 +25,7 @@ internal sealed class RaftEventNotifier
     internal event Func<int, long, Task>? OnLeadershipLost;
     internal event Action<IReadOnlyList<RaftPartitionRange>>? OnPartitionMapChanged;
     internal event Action<ClusterMembership>? OnMembershipChanged;
+    internal event Action<RaftClockStatus>? OnClockOutOfLineChanged;
 
     internal void InvokeRestoreStarted(int partitionId)
     {
@@ -103,4 +104,7 @@ internal sealed class RaftEventNotifier
 
     internal void RaiseMembershipChanged(ClusterMembership membership) =>
         OnMembershipChanged?.Invoke(membership);
+
+    internal void RaiseClockOutOfLineChanged(RaftClockStatus status) =>
+        OnClockOutOfLineChanged?.Invoke(status);
 }

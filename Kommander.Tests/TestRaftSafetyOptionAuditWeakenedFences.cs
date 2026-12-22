@@ -116,6 +116,7 @@ public sealed class TestRaftSafetyOptionAuditWeakenedFences
             LostAcknowledgedEntriesPolicy = LostAcknowledgedEntriesPolicy.AcceptAndLog,
             EnableCheckQuorum = false,
             ApplicationDurabilityProvider = null,
+            MaxClockOffset = TimeSpan.Zero,
             BackfillEnabled = false,
             SnapshotRescueMaxConsecutiveCycles = 0,
             SnapshotRescueProbeInterval = TimeSpan.Zero,

@@ -338,6 +338,24 @@ internal sealed class ElectionCoordinator
 
         candidacyWithheldLogged = false;
 
+        // This node's wall clock is out of line with a majority of the voters. A term it won would stamp
+        // entries with that clock, and with a fast clock the other voters refuse its messages anyway. Like
+        // the two holds above it has no bound: it clears when the clock is corrected. Logged once per
+        // episode.
+        if (ClockHoldsCandidacy())
+        {
+            if (!clockHoldLogged)
+            {
+                clockHoldLogged = true;
+                logger.LogWarnClockHoldsCandidacy(host.LocalEndpoint, host.PartitionId, coreState.NodeState);
+            }
+
+            reason = "the wall clock of this node is out of line with a majority of the voters";
+            return true;
+        }
+
+        clockHoldLogged = false;
+
         if (!wal.HasPresenceGap() || !KnowsFresherAliveVoter(wal.GetPresentIndex()))
         {
             candidacyDeferrals = 0;
@@ -628,6 +646,14 @@ internal sealed class ElectionCoordinator
         || (!string.IsNullOrEmpty(expectedLeader) && coreState.IsKnownNotLeading(expectedLeader, coreState.CurrentTerm));
 
     /// <summary>
+    /// Records that <paramref name="endpoint"/> left the leadership of <paramref name="term"/>, from a
+    /// step-down notice that this node refuses for its timestamp. A node that stepped down in a term can
+    /// lead only a later one, which is the same fact a vote-path message proves. Without the record a
+    /// quiesced follower would keep trusting SWIM about a leader that left.
+    /// </summary>
+    public void NoteLeadershipLeft(string endpoint, long term) => NoteSenderDoesNotLead(endpoint, term + 1);
+
+    /// <summary>
     /// Records what a vote-path message for <paramref name="voteTerm"/> proves about its sender: it
     /// leads no term below <paramref name="voteTerm"/> (see
     /// <see cref="RaftPartitionCoreState.NoteNotLeading"/> for why that holds for a pre-vote probe, a
@@ -666,8 +692,8 @@ internal sealed class ElectionCoordinator
     /// <summary>
     /// Sends a leaderless notice (<see cref="RequestVotesRequest.NoticeOnly"/>) to the voters of the
     /// range, at most once per election timeout. Called from an election-timer round that this node
-    /// yields for a reason with no bound: a storage quarantine, a stalled disk, or a candidacy the
-    /// application withheld.
+    /// yields for a reason with no bound: a storage quarantine, a stalled disk, a candidacy the
+    /// application withheld, or a wall clock that is out of line.
     /// <para><b>Why a held candidate still speaks.</b> A pre-vote does two things: it asks for a
     /// grant, and it tells every peer that the sender is a follower with no leader. A held candidate
     /// must not ask, but its peers still need the second part. A quiesced leader wakes on it and
@@ -756,9 +782,9 @@ internal sealed class ElectionCoordinator
         }
 
         // A stalled disk never campaigns, and neither does a replica whose candidacy the application
-        // withheld, whether this election was reached by timeout or by a step-down notice from a peer
-        // (which skips the cooldown block below).
-        if ((IsLocalWalStalled() || coreState.CandidacyWithheld) && ShouldDeferCandidacy(out string unconditionalDeferral))
+        // withheld or whose wall clock is out of line, whether this election was reached by timeout or by
+        // a step-down notice from a peer (which skips the cooldown block below).
+        if (CandidacyHeldWithoutBound() && ShouldDeferCandidacy(out string unconditionalDeferral))
         {
             if (leaderlessWarn)
                 logger.LogWarnLeaderlessCandidacyHeld(host.LocalEndpoint, host.PartitionId, coreState.NodeState, leaderlessMs, LeaderlessWarnTimeoutMultiple, unconditionalDeferral);
@@ -934,8 +960,8 @@ internal sealed class ElectionCoordinator
             return;
         }
 
-        // Read before ShouldDeferCandidacy: these two holds are the ones with no bound.
-        bool unboundedHold = IsLocalWalStalled() || coreState.CandidacyWithheld;
+        // Read before ShouldDeferCandidacy: these holds are the ones with no bound.
+        bool unboundedHold = CandidacyHeldWithoutBound();
 
         // A gapped log with a fresher live voter known: yield the round (bounded) instead of
         // probing for a term this node would refuse at the promotion gates. Unlike the removed
@@ -945,8 +971,8 @@ internal sealed class ElectionCoordinator
             if (leaderlessWarn)
                 logger.LogWarnLeaderlessCandidacyHeld(host.LocalEndpoint, host.PartitionId, coreState.NodeState, leaderlessMs, LeaderlessWarnTimeoutMultiple, deferral);
 
-            // A stalled disk and a withheld candidacy have no bound, like the storage quarantine
-            // above: the peers are told that this node has no leader. The gap deferral is bounded
+            // A stalled disk, a withheld candidacy and a wrong clock have no bound, like the storage
+            // quarantine above: the peers are told that this node has no leader. The gap deferral is bounded
             // and ends in an ordinary pre-vote, which carries the same statement.
             if (unboundedHold)
                 await SendLeaderlessNoticeAsync(currentTime, nowTicks).ConfigureAwait(false);
@@ -1160,6 +1186,14 @@ internal sealed class ElectionCoordinator
                 return;
             }
 
+            // Clock fence. A pre-vote merges no clock, but a grant is a promise to vote, and the vote
+            // request that follows it would be refused for the same timestamp. A node with a fast clock
+            // would then burn a term in every round. Denied here, it stays a pre-vote and disturbs
+            // nobody. After the notice and the leader branch above on purpose: what this message proves
+            // about its sender does not depend on its timestamp, and a quiesced leader must still wake.
+            if (host.RefusesClockOf(node.Endpoint, timestamp, PeerClockFence.PreVote))
+                return;
+
             // Deny if we ourselves would not start an election right now: a pre-vote grant must be
             // consistent with our own willingness to campaign, so this mirrors the Follower cases of
             // the CheckPartitionLeadershipAsync election trigger. Both decisions rely only on LOCAL
@@ -1289,6 +1323,12 @@ internal sealed class ElectionCoordinator
                 logger.LogWarnLeaderlessDenyingVote(host.LocalEndpoint, host.PartitionId, coreState.NodeState, voteDenyLeaderlessMs, LeaderlessWarnTimeoutMultiple, "vote", node.Endpoint, voteTerm, $"stale term, CurrentTerm={coreState.CurrentTerm}");
             return;
         }
+
+        // Clock fence, ahead of the term adoption: a refused message must change nothing (see
+        // PeerClockFence), and a grant would merge the timestamp. A term that this node does not adopt
+        // here cannot hurt. No vote was cast in it, and any later leader brings its own term.
+        if (host.RefusesClockOf(node.Endpoint, timestamp, PeerClockFence.Vote))
+            return;
 
         // Raft §5.1: a RequestVote carrying a term higher than ours makes us adopt that term
         // REGARDLESS of our current state. The adoption is what arms the `coreState.CurrentTerm > leaderTerm`
@@ -1842,6 +1882,23 @@ internal sealed class ElectionCoordinator
 
     // Whether the current withheld-candidacy episode has been logged (one line per episode).
     private bool candidacyWithheldLogged;
+
+    /// <summary>Set once the clock hold was logged for the current episode; cleared when it ends.</summary>
+    private bool clockHoldLogged;
+
+    /// <summary>
+    /// True when this node's wall clock keeps it from leading this range. A range with no other voter is
+    /// exempt: no other node can lead it, and there is no peer whose clock its messages could move.
+    /// </summary>
+    internal bool ClockHoldsCandidacy() => host.IsClockOutOfLine && CountVoterPeers() > 0;
+
+    /// <summary>
+    /// The reasons to yield every round for as long as they last: a stalled disk, a candidacy the
+    /// application withheld, a wall clock that is out of line. Each is a local fact that ends on its own
+    /// or by operator action. The peers get a leaderless notice while one holds.
+    /// </summary>
+    private bool CandidacyHeldWithoutBound() =>
+        IsLocalWalStalled() || coreState.CandidacyWithheld || ClockHoldsCandidacy();
 
     private readonly Random random;
 }

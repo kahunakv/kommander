@@ -153,10 +153,12 @@ public class TestGossipWireRoundTrip
     [Fact]
     public void GrpcPingResponse_SurvivesRoundTrip()
     {
-        GrpcPingResponse original = new() { Alive = true, Incarnation = 7 };
+        GrpcPingResponse original = new() { Alive = true, Incarnation = 7, PhysicalTimeMs = 1_767_225_600_000, HlcTimeMs = 1_767_225_600_005 };
         GrpcPingResponse parsed = GrpcPingResponse.Parser.ParseFrom(original.ToByteArray());
         Assert.True(parsed.Alive);
         Assert.Equal(7, parsed.Incarnation);
+        Assert.Equal(1_767_225_600_000, parsed.PhysicalTimeMs);
+        Assert.Equal(1_767_225_600_005, parsed.HlcTimeMs);
     }
 
     [Fact]
@@ -195,12 +197,28 @@ public class TestGossipWireRoundTrip
     [Fact]
     public void PingResponse_SurvivesRestJsonRoundTrip()
     {
-        PingResponse original = new(true, 7);
+        PingResponse original = new(true, 7) { PhysicalTimeMs = 1_767_225_600_000, HlcTimeMs = 1_767_225_600_005 };
         string json = JsonSerializer.Serialize(original, RestJsonContext.Default.PingResponse);
         PingResponse? parsed = JsonSerializer.Deserialize(json, RestJsonContext.Default.PingResponse);
         Assert.NotNull(parsed);
-        Assert.True(parsed.Alive);
-        Assert.Equal(7, parsed.Incarnation);
+        Assert.Equal(original, parsed);
+    }
+
+    /// <summary>A peer of an older version sends no clock. Both codecs read that as zero, "not known".</summary>
+    [Fact]
+    public void PingResponse_OfAnOlderPeer_ReadsAsAnUnknownClock()
+    {
+        PingResponse? json = JsonSerializer.Deserialize("""{"alive":true,"incarnation":7}""", RestJsonContext.Default.PingResponse);
+        Assert.NotNull(json);
+        Assert.Equal(0, json.PhysicalTimeMs);
+        Assert.Equal(0, json.HlcTimeMs);
+
+        // Fields 1 and 2 only, as the older schema writes them.
+        GrpcPingResponse grpc = GrpcPingResponse.Parser.ParseFrom(new byte[] { 0x08, 0x01, 0x10, 0x07 });
+        Assert.True(grpc.Alive);
+        Assert.Equal(7, grpc.Incarnation);
+        Assert.Equal(0, grpc.PhysicalTimeMs);
+        Assert.Equal(0, grpc.HlcTimeMs);
     }
 
     [Fact]

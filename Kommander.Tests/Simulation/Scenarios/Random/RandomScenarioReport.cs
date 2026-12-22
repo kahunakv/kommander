@@ -116,6 +116,18 @@ public sealed record RandomScenarioReport
     public int RingWritesAcknowledged { get; init; }
 
     /// <summary>
+    /// Readings that rule <c>hlc-lead-bounded</c> judged. See
+    /// <see cref="ClusterInvariantRunner.HlcLeadsJudged"/>.
+    /// </summary>
+    public long HlcLeadsJudged { get; init; }
+
+    /// <summary>
+    /// The highest lead of the hybrid logical clock on a node whose wall clock was right, in
+    /// milliseconds. See <see cref="ClusterInvariantRunner.HighestHealthyHlcLeadMs"/>.
+    /// </summary>
+    public long HighestHealthyHlcLeadMs { get; init; }
+
+    /// <summary>
     /// Highest term any node held on the run's partition at the end, or -1 when no view was read.
     /// Every election raises the term, so on a run with no fault this is the leader churn: a healthy
     /// cluster that keeps its first leader ends at term 1 or 2.

@@ -1719,6 +1719,56 @@ public class RaftConfiguration
     /// </summary>
     public TimeSpan PingInterval { get; set; } = TimeSpan.FromSeconds(1);
 
+    // ── Clock offset ──────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// The largest lead over this node's own wall clock that the timestamp of a peer message may have.
+    /// A message with a larger lead is refused whole, before it changes any state. Default 15 seconds.
+    /// <see cref="TimeSpan.Zero"/> turns the limit off: the clocks are then only measured and reported,
+    /// and the safety audit reports the choice at startup.
+    ///
+    /// <para><b>What it prevents.</b> Every Raft message carries the hybrid logical clock (HLC) of its
+    /// sender, and the receiver merges it. The merge only moves forward. Without a limit, one node with a
+    /// fast wall clock moves the HLC of every node, a restart does not correct it, and every age that an
+    /// application measures with that clock is wrong until real time catches up: a TTL deletes rows
+    /// early, a lease ends early.</para>
+    ///
+    /// <para><b>What it costs.</b> A refused message is a lost message. A node whose clock is out by more
+    /// than the limit cannot lead (its heartbeats are refused, so the others elect another leader), and a
+    /// node whose clock is slow by more than the limit cannot follow. When a majority of the voters is on
+    /// one side of this node by more than the limit, this node gives up its leaderships and does not
+    /// campaign until its clock is corrected (<see cref="IRaft.OnClockOutOfLineChanged"/>).</para>
+    ///
+    /// <para><b>The value.</b> It must be above 10 seconds, because a restore can put a legal lead of that
+    /// size on the HLC. The default leaves 5 seconds above that for the real offset between two nodes.
+    /// Set the same value on every node.</para>
+    ///
+    /// <para><b>When the clock of the cluster already moved</b>, for example before an upgrade from a
+    /// version without the limit, a restart finds timestamps from the future in the local log. A node that
+    /// restores a clock more than 10 seconds above the limit suspends the limit
+    /// (<see cref="RaftClockStatus.LimitSuspended"/>) and logs an error. It then accepts its peers, because
+    /// the nodes of such a cluster would otherwise refuse each other and have no leader. The limit is on
+    /// again when the clock is within it. A node with an empty store has nothing to restore, so it refuses
+    /// such a cluster: start it with <see cref="TimeSpan.Zero"/> until it caught up.</para>
+    ///
+    /// <para><b>After a clock is corrected.</b> The HLC of the node stays high, also across a restart,
+    /// because the restart reads it from the log and from the persisted floor. The node follows, but its
+    /// peers refuse it as a leader until real time comes within the limit of its HLC. An empty store
+    /// cures it earlier. When two of three nodes were fast, they form a majority that the healthy node
+    /// refuses, and the healthy node then cannot follow until one of them is cured.</para>
+    /// </summary>
+    public TimeSpan MaxClockOffset { get; set; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// Distance between the wall clock of a peer and the wall clock of this node past which the node
+    /// writes a warning: one when the offset passes it, and one when the offset is back below half of it.
+    /// Default 500 ms, which NTP keeps far away on a healthy node. <see cref="TimeSpan.Zero"/> disables
+    /// those log lines only; the <c>raft.clock.*</c> gauges and <see cref="IRaft.GetClockStatus"/> do not
+    /// depend on it. The measurement comes from the SWIM ping, so nothing is measured with
+    /// <see cref="PingInterval"/> at zero.
+    /// </summary>
+    public TimeSpan ClockOffsetWarnThreshold { get; set; } = TimeSpan.FromMilliseconds(500);
+
     // ── Leader balancer ───────────────────────────────────────────────────────
 
     /// <summary>
@@ -2553,6 +2603,22 @@ public class RaftConfiguration
 
         // A mark that the audit can never match leaves the Warning it was meant to lower, and the
         // log gives no hint why. Refuse it here with the key that is wrong.
+        if (MaxClockOffset < TimeSpan.Zero)
+            throw new RaftException(
+                $"[Kommander] MaxClockOffset ({MaxClockOffset}) must not be negative; use zero for no limit.");
+
+        // A restore whose log lacks its newest entry merges a bound that runs up to the slack ahead of
+        // real time. A limit at or below that would refuse the messages of a healthy node.
+        if (MaxClockOffset > TimeSpan.Zero && MaxClockOffset.TotalMilliseconds <= RaftWriteAhead.HlcFloorSlackMs)
+            throw new RaftException(
+                $"[Kommander] MaxClockOffset ({MaxClockOffset}) must be above {RaftWriteAhead.HlcFloorSlackMs} ms, or zero " +
+                "for no limit. A healthy node can lead its wall clock by that much after a restore, and a " +
+                "smaller limit would refuse its messages.");
+
+        if (ClockOffsetWarnThreshold < TimeSpan.Zero)
+            throw new RaftException(
+                $"[Kommander] ClockOffsetWarnThreshold ({ClockOffsetWarnThreshold}) must not be negative; use zero to disable the warning.");
+
         if (IntendedFenceDeviations is null)
             throw new RaftException(
                 "[Kommander] IntendedFenceDeviations must not be null. Leave it empty when no fence is " +

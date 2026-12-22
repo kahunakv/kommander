@@ -100,7 +100,7 @@ public class TestSnapshotInstallExecutor
     {
         (RaftPartitionStateMachine sm, FakeHost host, CapturingFacade wal, CapturingTransfer transfer) = Build();
         sm.SetLeaderForTesting(1);
-        HLCTimestamp senderTime = new(9, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 3_600_000, 7);
+        HLCTimestamp senderTime = new(9, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 10_000, 7); // inside MaxClockOffset
 
         RaftResponse resp = await sm.InstallSnapshotAsync(
             Install(snapshotIndex: 100, lastIncludedTerm: 3, leaderTerm: 3, leaderEndpoint: "L:1", senderTime: senderTime));
@@ -118,7 +118,7 @@ public class TestSnapshotInstallExecutor
     {
         (RaftPartitionStateMachine sm, FakeHost host, CapturingFacade wal, CapturingTransfer transfer) = Build();
         sm.SetLeaderForTesting(5);
-        HLCTimestamp senderTime = new(9, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 3_600_000, 7);
+        HLCTimestamp senderTime = new(9, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 10_000, 7); // inside MaxClockOffset
 
         RaftResponse resp = await sm.InstallSnapshotAsync(
             Install(snapshotIndex: 100, lastIncludedTerm: 4, leaderTerm: 3, senderTime: senderTime));

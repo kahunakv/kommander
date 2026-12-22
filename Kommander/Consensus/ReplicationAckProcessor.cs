@@ -153,6 +153,13 @@ internal sealed class ReplicationAckProcessor
             return;
         }
 
+        // Clock fence, before the merge and before any cursor moves. An ack normally carries back the
+        // timestamp this leader sent, which is at or below its clock and always passes. The higher-term
+        // branch above stays ahead of it: it merges no clock, and it is the only way a stale leader
+        // learns a newer term from a follower.
+        if (host.RefusesClockOf(endpoint, timestamp, PeerClockFence.AppendAck))
+            return;
+
         HLCTimestamp currentTime = host.HybridLogicalClock.ReceiveEvent(host.LocalNodeId, timestamp);
 
         if (endpoint != host.LocalEndpoint)

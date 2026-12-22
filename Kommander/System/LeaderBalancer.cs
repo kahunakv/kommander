@@ -34,6 +34,7 @@ internal sealed class LeaderBalancer
     private readonly ConcurrentDictionary<string, string> systemConfiguration;
     private readonly Action<string, TransferLeadershipSuggestionRequest> sendSuggestion;
     private readonly LivenessTable liveness;
+    private readonly Func<string, bool> clockForbidsLeading;
     private readonly RaftConfiguration configuration;
     private readonly string localEndpoint;
 
@@ -46,6 +47,7 @@ internal sealed class LeaderBalancer
         ConcurrentDictionary<string, string> systemConfiguration,
         Action<string, TransferLeadershipSuggestionRequest> sendSuggestion,
         LivenessTable liveness,
+        Func<string, bool> clockForbidsLeading,
         RaftConfiguration configuration,
         string localEndpoint,
         ILogger<IRaft> logger)
@@ -59,6 +61,7 @@ internal sealed class LeaderBalancer
         this.systemConfiguration = systemConfiguration;
         this.sendSuggestion = sendSuggestion;
         this.liveness = liveness;
+        this.clockForbidsLeading = clockForbidsLeading;
         this.configuration = configuration;
         this.localEndpoint = localEndpoint;
     }
@@ -144,7 +147,7 @@ internal sealed class LeaderBalancer
         // Classified after the completeness guard on purpose: the detector's hysteresis counts
         // passes, so crediting a pass that never planned anything would shorten the enter delay by
         // exactly the number of passes the cluster spent with an incomplete view.
-        IReadOnlySet<string> slowNodes = _slowNodeDetector.Classify(view);
+        IReadOnlySet<string> unfitNodes = WithClockExclusions(_slowNodeDetector.Classify(view), view);
 
         IReadOnlyDictionary<int, DateTimeOffset> cooldowns;
         if (_outstandingMoves.Count > 0)
@@ -189,7 +192,7 @@ internal sealed class LeaderBalancer
             };
 
         IReadOnlyList<LeaderMove> moves =
-            LeaderBalancePlanner.Plan(view, partitionMap, planConfig, cooldowns, now, slowNodes);
+            LeaderBalancePlanner.Plan(view, partitionMap, planConfig, cooldowns, now, unfitNodes);
 
         long systemTerm = getSystemTerm();
 
@@ -214,5 +217,25 @@ internal sealed class LeaderBalancer
         }
 
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Adds the live voters whose clock keeps them from leading
+    /// (<see cref="Kommander.Time.ClockOffsetMonitor.CannotLeadUnderLimit"/>) to the nodes that must not
+    /// receive leadership. Such a node gave up its leaderships, so to the count tier it is the coldest
+    /// node of the cluster, and without this every pass would plan moves to it that its peers refuse.
+    /// Returns <paramref name="slowNodes"/> itself in the common case of no exclusion.
+    /// </summary>
+    private IReadOnlySet<string> WithClockExclusions(IReadOnlySet<string> slowNodes, GlobalLeadershipView view)
+    {
+        HashSet<string>? merged = null;
+
+        foreach (string voter in view.LiveVoters)
+        {
+            if (clockForbidsLeading(voter))
+                (merged ??= new HashSet<string>(slowNodes, StringComparer.Ordinal)).Add(voter);
+        }
+
+        return merged ?? slowNodes;
     }
 }

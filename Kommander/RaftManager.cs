@@ -198,6 +198,13 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
     private readonly GossipService gossipService;
 
     /// <summary>
+    /// Offsets of the peers' wall clocks, the lead of the local HLC, and the verdict that takes this node
+    /// out of leadership. Written by <see cref="gossipService"/>'s pings and by the message handlers of
+    /// the partitions; read by every partition on its tick.
+    /// </summary>
+    private readonly ClockOffsetMonitor clockMonitor;
+
+    /// <summary>
     /// SWIM failure-detector liveness table. Owned by <see cref="GossipService"/>;
     /// exposed here for callers in other subsystems (coordinator, balancer).
     /// </summary>
@@ -616,6 +623,42 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
         remove => eventNotifier.OnMembershipChanged -= value;
     }
 
+    /// <inheritdoc/>
+    public event Action<RaftClockStatus>? OnClockOutOfLineChanged
+    {
+        add => eventNotifier.OnClockOutOfLineChanged += value;
+        remove => eventNotifier.OnClockOutOfLineChanged -= value;
+    }
+
+    /// <inheritdoc/>
+    public RaftClockStatus GetClockStatus() => clockMonitor.GetStatus();
+
+    /// <summary>The node's clock monitor, for the partition host adapter and the balancer.</summary>
+    internal ClockOffsetMonitor ClockMonitor => clockMonitor;
+
+    /// <summary>
+    /// Reacts to the verdict of <see cref="clockMonitor"/>. A node that is out of line must give up its
+    /// quiesced leaderships too, and a quiesced partition can be outside the hot set, where no tick
+    /// reaches it before the safety sweep. So those partitions are made hot first.
+    /// <para>The host's handler runs on the ping loop, inside the round trip of a ping. An exception that
+    /// left here would read as a failed ping and mark a healthy peer Suspect, so it is logged and
+    /// dropped.</para>
+    /// </summary>
+    private void OnClockVerdictChanged(RaftClockStatus status)
+    {
+        if (status.OutOfLine)
+            WakePartitionsForLeader(LocalEndpoint);
+
+        try
+        {
+            eventNotifier.RaiseClockOutOfLineChanged(status);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "[{LocalEndpoint}] OnClockOutOfLineChanged handler failed", LocalEndpoint);
+        }
+    }
+
     /// <summary>
     /// Constructor
     /// </summary>
@@ -691,6 +734,14 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
         // coordinator constructor reads manager.Liveness (which forwards here).
         // GossipService gets a lazy Func<> so it can reference systemCoordinator
         // after both are constructed.
+        clockMonitor = new ClockOffsetMonitor(
+            configuration,
+            hybridLogicalClock,
+            LocalEndpoint,
+            () => systemCoordinator!.GetMembership(),
+            OnClockVerdictChanged,
+            Logger);
+
         gossipService = new GossipService(
             communication,
             () => Nodes,
@@ -699,6 +750,8 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
             WakePartitionsForLeader,
             configuration,
             LocalEndpoint,
+            hybridLogicalClock,
+            clockMonitor,
             Logger);
 
         joinService = new ClusterJoinService(

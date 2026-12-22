@@ -233,6 +233,21 @@ internal sealed class FollowerAppendHandler
             return;
         }
 
+        // Clock fence: the timestamp would move this node's clock past MaxClockOffset. The whole message
+        // is refused here, ahead of the leader adoption, the merge and the write (see PeerClockFence for
+        // why the merge alone must never be skipped). No reply: to the sender this is a lost message, so
+        // a leader with a fast clock loses its quorum contact and steps down, and this follower's election
+        // timer, which only an accepted append resets, replaces it.
+        //
+        // A quiesced follower has no such timer. It trusts SWIM, and SWIM reports the sender Alive. If it
+        // stayed quiesced, a range whose leader's clock went wrong would keep a leader that nobody
+        // listens to. So the refusal ends quiescence.
+        if (host.RefusesClockOf(endpoint, timestamp, PeerClockFence.Append))
+        {
+            coreState.SetQuiesced(false);
+            return;
+        }
+
         // leaderTerm >= coreState.CurrentTerm is guaranteed here (the coreState.CurrentTerm > leaderTerm case returned
         // above). A valid AppendEntries authoritatively identifies the single leader of leaderTerm,
         // so adopt it regardless of whom we voted for this term. Granting a vote to a candidate does

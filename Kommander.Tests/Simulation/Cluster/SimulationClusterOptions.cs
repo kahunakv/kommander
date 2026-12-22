@@ -76,6 +76,29 @@ public sealed record SimulationClusterOptions
     public bool ModelSwimLiveness { get; init; }
 
     /// <summary>
+    /// When true, the wall clock of every node counts from simulated time also in threaded mode. Driven
+    /// mode always does. See <see cref="SimulatedWallClock"/>.
+    ///
+    /// <para>A scenario about a wrong clock needs it when it waits for the lead of a hybrid logical clock
+    /// to go away: that lead shrinks only as the wall clock advances, and a real one does not follow the
+    /// steps of the run. Off by default, so the existing scenarios keep the clock they had.</para>
+    /// </summary>
+    public bool SimulateWallClock { get; init; }
+
+    /// <summary>
+    /// When true, the harness plays the clock measurement of the SWIM ping: at every step, each running
+    /// node measures the wall clock of every running peer that it can reach in both directions, with no
+    /// round trip. See <see cref="SimulationCluster"/>'s <c>UpdateClockMeasurements</c>.
+    ///
+    /// <para><b>Why it exists.</b> The harness drives no SWIM pings, so without it no node ever learns
+    /// that a clock is wrong, and a node that is out of line never gives up its leadership. A scenario
+    /// that wants the real ping calls <c>RaftManager.PingAsync</c> itself.</para>
+    ///
+    /// <para>Off by default, so a run can also test the refusals alone.</para>
+    /// </summary>
+    public bool ModelClockPings { get; init; }
+
+    /// <summary>
     /// Simulated milliseconds between a durable write and its fsync, applied to every node's store.
     /// Zero, the default, leaves no window for a crash to catch. Raise it to model a slow disk.
     /// </summary>

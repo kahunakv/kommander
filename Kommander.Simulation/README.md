@@ -88,6 +88,11 @@ moved the clock past `RaftConfiguration.ProposalTimeout`. So when you await a cl
 stepping while it is in flight. `VirtualTickSource.PendingDelayCount` and
 `NextDelayDueMilliseconds` tell you what is waiting for time.
 
+To test a wrong wall clock, give each node its own offset in the `HybridLogicalClock` delegate, and
+change the offset during the run. `ClusterInvariantSet.CheckHlcLeadBounded` then checks that no node
+with a right wall clock was moved ahead by another node. Pass it only the nodes whose own clock was
+right for the whole run.
+
 The leadership-barrier drain loops stay on real time on purpose. They wait for write-ahead-log writes
 to land, which you complete by pumping the write-ahead log, not by moving time.
 

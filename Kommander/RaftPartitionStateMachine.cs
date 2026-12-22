@@ -799,6 +799,16 @@ public sealed class RaftPartitionStateMachine
                     }
                 }
 
+                // Clock verdict: a majority of the voters measures this node's wall clock past
+                // MaxClockOffset. A slow clock still leads as far as the peers can tell, and a fast one
+                // would first have to lose its quorum contact, so this node yields on its own. Before the
+                // quiesced return below: a quiesced leader must yield as well.
+                if (election.ClockHoldsCandidacy())
+                {
+                    await StepDownOnClockOutOfLineAsync().ConfigureAwait(false);
+                    return;
+                }
+
                 // Durable-write stall watchdog: this leader's own WAL write has been unanswered by the
                 // storage engine for longer than the bound. Its network liveness is intact — heartbeats
                 // keep flowing, so no follower will elect on its own — but every proposal it accepts is
@@ -1054,6 +1064,16 @@ public sealed class RaftPartitionStateMachine
         RaftNode? targetNode = host.Nodes.FirstOrDefault(node => node.Endpoint == targetEndpoint);
         if (targetNode is null)
         {
+            CompleteReply(replyCorrelationId, new(RaftResponseType.None, RaftOperationStatus.Errored, 0L));
+            return;
+        }
+
+        // The handover steps this leader down before the target answers. A target whose clock is past
+        // MaxClockOffset cannot win, because the other voters refuse its vote requests, so the partition
+        // would only lose its leader. Keep leading.
+        if (host.PeerClockForbidsLeading(targetEndpoint))
+        {
+            logger.LogWarnTransferTargetClockOutOfLine(host.LocalEndpoint, host.PartitionId, coreState.NodeState, targetEndpoint);
             CompleteReply(replyCorrelationId, new(RaftResponseType.None, RaftOperationStatus.Errored, 0L));
             return;
         }
@@ -2188,6 +2208,12 @@ public sealed class RaftPartitionStateMachine
             if (node.Endpoint == host.LocalEndpoint)
                 continue;
 
+            // The notice makes its target campaign at once. A peer whose clock keeps it from leading
+            // would only burn a term. Skipped when this node is itself the one out of line: then it
+            // measures every healthy peer as wrong.
+            if (!host.IsClockOutOfLine && host.PeerClockForbidsLeading(node.Endpoint))
+                continue;
+
             long commitIndex = tracker.GetCommitFrontierOrDefault(
                 node.Endpoint,
                 tracker.GetStartCommitIndexOrDefault(node.Endpoint, 0));
@@ -2220,6 +2246,16 @@ public sealed class RaftPartitionStateMachine
 
         if (!string.IsNullOrEmpty(host.Leader) && host.Leader != request.Endpoint)
             return;
+
+        // Clock fence (see PeerClockFence). A leader with a fast clock that gives up sends exactly this
+        // message, so what the notice says is kept: the sender leads this term no more. That ends
+        // quiescence here, and the election timer replaces the leader. Only the fast path is lost, the
+        // campaign at once, because it would merge the timestamp.
+        if (host.RefusesClockOf(request.Endpoint, request.Time, PeerClockFence.StepDown))
+        {
+            election.NoteLeadershipLeft(request.Endpoint, request.Term);
+            return;
+        }
 
         HLCTimestamp currentTime = host.HybridLogicalClock.ReceiveEvent(host.LocalNodeId, request.Time);
 
@@ -2273,6 +2309,14 @@ public sealed class RaftPartitionStateMachine
             return;
         }
 
+        // Same for a wall clock that is out of line with a majority of the voters: this node does not
+        // campaign, so accepting would only end the sender's leadership.
+        if (election.ClockHoldsCandidacy())
+        {
+            logger.LogWarnTransferRefusedClockOutOfLine(host.LocalEndpoint, host.PartitionId, coreState.NodeState, request.Endpoint, request.Term);
+            return;
+        }
+
         // Membership fence: only the current leader (necessarily a roster member) may hand us
         // leadership; a non-member must not be able to trigger a disruptive election.
         if (!host.IsMember(request.Endpoint))
@@ -2283,6 +2327,14 @@ public sealed class RaftPartitionStateMachine
 
         if (!string.IsNullOrEmpty(host.Leader) && host.Leader != request.Endpoint)
             return;
+
+        // Clock fence (see PeerClockFence). The sender stepped down before it sent this, so the vacancy
+        // is recorded as for a refused step-down notice.
+        if (host.RefusesClockOf(request.Endpoint, request.Time, PeerClockFence.Transfer))
+        {
+            election.NoteLeadershipLeft(request.Endpoint, request.Term);
+            return;
+        }
 
         HLCTimestamp currentTime = host.HybridLogicalClock.ReceiveEvent(host.LocalNodeId, request.Time);
 
@@ -2640,7 +2692,7 @@ public sealed class RaftPartitionStateMachine
 
         KommanderMetrics.WalStallStepDownsTotal.Add(1);
 
-        await DemoteOnLocalStorageFaultAsync(stepDownTarget, currentTime, nowTicks).ConfigureAwait(false);
+        await DemoteOnLocalFaultAsync(stepDownTarget, currentTime, nowTicks).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -2664,18 +2716,39 @@ public sealed class RaftPartitionStateMachine
                 stepDownTarget?.Endpoint ?? "(no peer)", reason);
         }
 
-        await DemoteOnLocalStorageFaultAsync(stepDownTarget, currentTime, nowTicks).ConfigureAwait(false);
+        await DemoteOnLocalFaultAsync(stepDownTarget, currentTime, nowTicks).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// The demotion shared by the step-downs for a local storage fault (a stalled write, a fail-stopped
-    /// engine): same-term voluntary demotion with the bookkeeping of <see cref="StepDownAsync"/>, every
+    /// Clock step-down: this node's wall clock is out of line with a majority of the voters
+    /// (<see cref="IRaftPartitionHost.IsClockOutOfLine"/>), so it must not stamp entries. Same demotion as
+    /// the storage step-downs; the election coordinator holds this node's candidacy while the verdict
+    /// lasts. The notice cuts the failover to a round trip when the clock is slow. When it is fast, the
+    /// successor refuses the timestamp of the notice, keeps only the fact that this node left, and
+    /// campaigns on its election timer.
+    /// </summary>
+    private async Task StepDownOnClockOutOfLineAsync()
+    {
+        HLCTimestamp currentTime = host.HybridLogicalClock.TrySendOrLocalEvent(host.LocalNodeId);
+        RaftNode? stepDownTarget = SelectStepDownTarget();
+        long nowTicks = host.GetMonotonicTimestamp();
+
+        logger.LogWarnClockStepDown(
+            host.LocalEndpoint, host.PartitionId, coreState.NodeState, coreState.CurrentTerm,
+            stepDownTarget?.Endpoint ?? "(no peer)");
+
+        await DemoteOnLocalFaultAsync(stepDownTarget, currentTime, nowTicks).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The demotion shared by the step-downs for a local fault (a stalled write, a fail-stopped
+    /// engine, a wall clock that is out of line): same-term voluntary demotion with the bookkeeping of <see cref="StepDownAsync"/>, every
     /// waiting caller answered so it re-routes to the successor, and a step-down notice to
     /// <paramref name="stepDownTarget"/> when there is one. A caller whose WAL write is still pending
     /// is answered <see cref="RaftOperationStatus.ProposalOutcomeUnknown"/>, never a definite refusal:
     /// the write completes later and a later leader can commit it.
     /// </summary>
-    private async Task DemoteOnLocalStorageFaultAsync(RaftNode? stepDownTarget, HLCTimestamp currentTime, long nowTicks)
+    private async Task DemoteOnLocalFaultAsync(RaftNode? stepDownTarget, HLCTimestamp currentTime, long nowTicks)
     {
         coreState.NodeState = RaftNodeState.Follower;
         host.Leader = "";

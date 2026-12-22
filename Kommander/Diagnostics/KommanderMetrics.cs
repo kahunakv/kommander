@@ -940,6 +940,34 @@ public static class KommanderMetrics
             description: "Age of the outbound send in flight to each peer, tagged by peer; 0 when the peer's sender is idle. A value that climbs toward three times TransportSendTimeout is a blocked sender: no Raft message reaches that peer from this node until the send ends or is abandoned.");
 
         Meter.CreateObservableGauge(
+            "raft.clock.hlc_lead_ms",
+            MeasureHlcLeads,
+            unit: "ms",
+            description: "Lead of the node's hybrid logical clock over its own wall clock, tagged by node; 0 when it does not lead. A value that stays above 10000 means a timestamp from the future entered the clock, and ages measured with it are wrong until real time catches up.");
+
+        Meter.CreateObservableGauge(
+            "raft.clock.peer_offset_ms",
+            MeasurePeerClockOffsets,
+            unit: "ms",
+            description: "Wall clock of each peer minus the wall clock of this node, tagged by node and peer, from the SWIM ping. The node with the wrong clock is the peer that stands out on the other nodes; on that node itself every peer stands out by the same amount.");
+
+        Meter.CreateObservableGauge(
+            "raft.clock.peer_offset_error_ms",
+            MeasurePeerClockOffsetErrors,
+            unit: "ms",
+            description: "Largest error of raft.clock.peer_offset_ms, tagged by node and peer: half of the round trip of the ping that measured it.");
+
+        Meter.CreateObservableGauge(
+            "raft.clock.out_of_line",
+            MeasureClocksOutOfLine,
+            description: "1 while the node keeps itself out of leadership because its wall clock is out of line with a majority of the voters, else 0, tagged by node.");
+
+        Meter.CreateObservableGauge(
+            "raft.clock.limit_suspended",
+            MeasureClockLimitsSuspended,
+            description: "1 while the node does not enforce MaxClockOffset, because its own log already held timestamps past the limit when it restored, else 0, tagged by node. It ends when raft.clock.hlc_lead_ms is within the limit.");
+
+        Meter.CreateObservableGauge(
             "raft.executor.client_queue_depth",
             MeasureClientQueueDepths,
             description: "Current number of client proposals pending in each partition executor's queue.");
@@ -1113,6 +1141,102 @@ public static class KommanderMetrics
             1,
             new KeyValuePair<string, object?>("peer", peer),
             new KeyValuePair<string, object?>("stage", stage));
+
+    // ── Clock ─────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Peer messages refused because their timestamp led the wall clock of this node by more than
+    /// <c>RaftConfiguration.MaxClockOffset</c>, tagged by <c>message</c> (append, append_ack, pre_vote,
+    /// vote, step_down, transfer, snapshot) and by <c>peer</c>. Refusals of one peer on several nodes
+    /// name a peer with a fast clock. Refusals of several peers on one node name that node: its clock is
+    /// slow.
+    /// </summary>
+    internal static readonly Counter<long> ClockRefusalsTotal =
+        Meter.CreateCounter<long>(
+            "raft.clock.refusals_total",
+            description: "Peer messages refused because their timestamp led the wall clock by more than MaxClockOffset, by message and peer.");
+
+    internal static void RecordClockRefusal(string messageType, string peer) =>
+        ClockRefusalsTotal.Add(
+            1,
+            new KeyValuePair<string, object?>("message", messageType),
+            new KeyValuePair<string, object?>("peer", peer));
+
+    /// <summary>
+    /// Times a node found its own wall clock out of line with a majority of the voters and took itself
+    /// out of leadership.
+    /// </summary>
+    internal static readonly Counter<long> ClockOutOfLineTotal =
+        Meter.CreateCounter<long>(
+            "raft.clock.out_of_line_total",
+            description: "Times this node took itself out of leadership because its wall clock was out of line with a majority of the voters.");
+
+    private static readonly List<WeakReference<Kommander.Time.ClockOffsetMonitor>> _registeredClockMonitors = [];
+    private static readonly object _clockMonitorLock = new();
+
+    /// <summary>
+    /// Registers a node's clock monitor so its measurements feed the <c>raft.clock.*</c> gauges. Weak
+    /// references let the monitor of a disposed manager be collected without unregistration.
+    /// </summary>
+    internal static void RegisterClockMonitor(Kommander.Time.ClockOffsetMonitor monitor)
+    {
+        lock (_clockMonitorLock)
+            _registeredClockMonitors.Add(new WeakReference<Kommander.Time.ClockOffsetMonitor>(monitor));
+    }
+
+    private static List<Kommander.Time.ClockOffsetMonitor> LiveClockMonitors()
+    {
+        List<Kommander.Time.ClockOffsetMonitor> live = [];
+
+        lock (_clockMonitorLock)
+        {
+            for (int i = _registeredClockMonitors.Count - 1; i >= 0; i--)
+            {
+                if (_registeredClockMonitors[i].TryGetTarget(out Kommander.Time.ClockOffsetMonitor? monitor))
+                    live.Add(monitor);
+                else
+                    _registeredClockMonitors.RemoveAt(i);
+            }
+        }
+
+        return live;
+    }
+
+    private static IEnumerable<Measurement<long>> MeasureHlcLeads()
+    {
+        foreach (Kommander.Time.ClockOffsetMonitor monitor in LiveClockMonitors())
+            yield return new Measurement<long>(monitor.HlcLeadMs, new KeyValuePair<string, object?>("node", monitor.LocalEndpoint));
+    }
+
+    private static IEnumerable<Measurement<int>> MeasureClocksOutOfLine()
+    {
+        foreach (Kommander.Time.ClockOffsetMonitor monitor in LiveClockMonitors())
+            yield return new Measurement<int>(monitor.OutOfLine ? 1 : 0, new KeyValuePair<string, object?>("node", monitor.LocalEndpoint));
+    }
+
+    private static IEnumerable<Measurement<int>> MeasureClockLimitsSuspended()
+    {
+        foreach (Kommander.Time.ClockOffsetMonitor monitor in LiveClockMonitors())
+            yield return new Measurement<int>(monitor.IsLimitSuspended() ? 1 : 0, new KeyValuePair<string, object?>("node", monitor.LocalEndpoint));
+    }
+
+    private static IEnumerable<Measurement<long>> MeasurePeerClockOffsets() =>
+        MeasurePeerClocks(static peer => peer.OffsetMs);
+
+    private static IEnumerable<Measurement<long>> MeasurePeerClockOffsetErrors() =>
+        MeasurePeerClocks(static peer => peer.ErrorMs);
+
+    private static IEnumerable<Measurement<long>> MeasurePeerClocks(Func<Kommander.Data.RaftPeerClockOffset, long> read)
+    {
+        foreach (Kommander.Time.ClockOffsetMonitor monitor in LiveClockMonitors())
+        {
+            foreach (Kommander.Data.RaftPeerClockOffset peer in monitor.GetStatus().Peers)
+                yield return new Measurement<long>(
+                    read(peer),
+                    new KeyValuePair<string, object?>("node", monitor.LocalEndpoint),
+                    new KeyValuePair<string, object?>("peer", peer.Endpoint));
+        }
+    }
 
     /// <summary>
     /// Registers a transport dispatcher so the age of each peer's send in flight feeds the

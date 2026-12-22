@@ -599,6 +599,9 @@ public sealed class SimulationCluster : IAsyncDisposable
         if (Options.ModelSwimLiveness)
             UpdateLivenessModel();
 
+        if (Options.ModelClockPings)
+            UpdateClockMeasurements();
+
         foreach (SimulationNode node in nodes)
             node.TickCheckLeader();
 
@@ -673,6 +676,42 @@ public sealed class SimulationCluster : IAsyncDisposable
                 if (now - since >= (long)window.TotalMilliseconds)
                     observer.Manager.Liveness.MarkSuspect(peer.Endpoint);
             }
+        }
+    }
+
+    /// <summary>
+    /// Plays the clock measurement of the SWIM ping for every running node. Runs once per step, before
+    /// the leader check, when <see cref="SimulationClusterOptions.ModelClockPings"/> is on.
+    ///
+    /// <para>The real ping also feeds the failure detector, which would evict a crashed node from the
+    /// roster in the middle of a run. This model carries only the clock. A peer that cannot be reached,
+    /// is paused or is crashed gives no measurement, so the old one ages, as it does in production.</para>
+    /// </summary>
+    private void UpdateClockMeasurements()
+    {
+        List<SimulationNode> running = nodes
+            .Where(node => node.LifecycleStatus == SimulationNodeLifecycleStatus.Running)
+            .ToList();
+
+        foreach (SimulationNode observer in running)
+        {
+            foreach (SimulationNode peer in running)
+            {
+                if (peer == observer
+                    || !Transport.CanDeliver(observer.Endpoint, peer.Endpoint)
+                    || !Transport.CanDeliver(peer.Endpoint, observer.Endpoint))
+                    continue;
+
+                observer.Manager.ClockMonitor.RecordPing(
+                    peer.Endpoint,
+                    observer.Manager.HybridLogicalClock.PhysicalTimeMs,
+                    TimeSpan.Zero,
+                    peer.Manager.HybridLogicalClock.PhysicalTimeMs,
+                    peer.Manager.HybridLogicalClock.CurrentL);
+            }
+
+            // The ping round does this also when it reaches nobody.
+            observer.Manager.ClockMonitor.Evaluate();
         }
     }
 

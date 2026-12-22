@@ -316,6 +316,11 @@ message GrpcPingRequest {
 message GrpcPingResponse {
     bool Alive = 1;
     int64 Incarnation = 2;
+    // The receiver's wall clock when it answered, in Unix milliseconds. Zero = not known: a peer
+    // that predates the field does not send it.
+    int64 PhysicalTimeMs = 3;
+    // The logical component of the receiver's hybrid logical clock, in Unix milliseconds. Zero = not known.
+    int64 HlcTimeMs = 4;
 }
 
 message GrpcPingReqRequest {

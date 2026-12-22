@@ -106,6 +106,11 @@ public sealed class RandomScenarioGenerator : ScenarioGenerator<RandomScenarioAc
         if (ActiveFaultCount == 0 && observation.Leader is not null && observation.Running.Count >= 5)
             Offer(options.RingPartitionWeight, 14);
 
+        // A node with a wrong clock cannot lead, and a slow one refuses what it receives, so it takes the
+        // budget like a node that is down.
+        if (HasBudget && observation.Running.Count > 0)
+            Offer(options.ClockJumpWeight, 15);
+
         if (DrawCategory(categories, "action-category") is not { } category)
             return Idle(index);
 
@@ -127,6 +132,7 @@ public sealed class RandomScenarioGenerator : ScenarioGenerator<RandomScenarioAc
                 observation.Running[Random.NextInt("read-target", 0, observation.Running.Count)]),
             13 => new RandomScenarioAction(index, RandomScenarioActionKind.ReadAtCutLeader, observation.Leader),
             14 => DrawRingPartition(index, observation),
+            15 => DrawClockJump(index, observation),
             // Two thirds of the outages carry a client write into the disruption. That overlap is
             // the only place a client can be told the wrong thing about its own operation, and the
             // two write variants disrupt different halves of it: one takes the leader away for
@@ -392,6 +398,85 @@ public sealed class RandomScenarioGenerator : ScenarioGenerator<RandomScenarioAc
 
         return new RandomScenarioAction(
             index, RandomScenarioActionKind.RingPartitionWrite, observation.Leader, straddler);
+    }
+
+    /// <summary>
+    /// The offsets a clock jump draws from, in milliseconds. A month in both directions is the machine
+    /// with the wrong date. Twenty and forty seconds are past a limit of 15 s but near it, so real time
+    /// can bring the logical clock of the node back inside the limit within a run. Five seconds is inside
+    /// the limit: the peers must accept it and nothing may be refused.
+    /// </summary>
+    private static readonly long[] ClockJumpOffsets =
+        [2_592_000_000, -2_592_000_000, 40_000, -40_000, 20_000, -20_000, 5_000, -5_000];
+
+    /// <summary>
+    /// The one node of the run that jumps ahead by more than the limit, once there is one.
+    ///
+    /// <para>The age bound corrects the wall clock but not the logical clock, which never goes back. So a
+    /// node that was fast stays impaired for the rest of the run: its peers refuse it as a leader. A second
+    /// such node costs a second member of the quorum, and in a cluster of three the two form a majority
+    /// that the healthy node refuses. That node then cannot catch up until real time reaches their clocks.
+    /// It is a real state, and the library documents it, but it is outside the budget of one impaired
+    /// node.</para>
+    /// </summary>
+    private string? fastNode;
+
+    /// <summary>
+    /// Draws a jump of one node's wall clock, the leader in half of the draws. The leader is where a fast
+    /// clock does the most: it stamps every entry and every heartbeat.
+    ///
+    /// <para>Two of three draws combine the jump with a second event on the same node, because a uniform
+    /// draw almost never puts them together and the quorum budget forbids it. In one, the node crashes and
+    /// restarts while its clock is wrong, so its new process starts from the wrong time. In the other, the
+    /// node is paused across the jump, so everything its peers sent before and during it arrives in one
+    /// burst afterwards.</para>
+    /// </summary>
+    private RandomScenarioAction DrawClockJump(int index, RandomScenarioObservation observation)
+    {
+        bool atLeader = Random.NextInt("clock-jump-leader", 0, 2) == 0;
+
+        string target = atLeader && observation.Leader is not null
+            ? observation.Leader
+            : PickRunning(observation, "clock-jump-target");
+
+        long offset = ClockJumpOffsets[Random.NextInt("clock-jump-offset", 0, ClockJumpOffsets.Length)];
+
+        RandomScenarioAction jump = new(index, RandomScenarioActionKind.JumpClock, target, null, offset);
+        RandomScenarioAction first = jump;
+
+        // Before the queue is touched: Start refuses a fault that is already active, and the queued half of
+        // the event would then run without the jump.
+        if (HasActiveFault(key => key == $"clock/{target}"))
+            return Idle(index);
+
+        if (jump.Value > options.MaxClockOffsetMs)
+        {
+            fastNode ??= target;
+
+            if (fastNode != target)
+                first = jump = jump with { Value = -jump.Value };
+        }
+
+        switch (Random.NextInt("clock-jump-kind", 0, 3))
+        {
+            case 0:
+                Enqueue(new RandomScenarioAction(0, RandomScenarioActionKind.CrashNode, target));
+                Enqueue(new RandomScenarioAction(0, RandomScenarioActionKind.RestartNode, target));
+                break;
+
+            case 1:
+                first = new RandomScenarioAction(index, RandomScenarioActionKind.PauseNode, target);
+                Enqueue(jump);
+                Enqueue(new RandomScenarioAction(0, RandomScenarioActionKind.ResumeNode, target));
+                break;
+        }
+
+        return Start(
+            first,
+            key: $"clock/{target}",
+            heal: jump with { Value = 0 },
+            costsQuorum: true,
+            index);
     }
 
     /// <summary>Draws a leadership transfer from the leader to one of its running followers.</summary>

@@ -191,6 +191,8 @@ public sealed class RandomScenarioRunner
             CutLeaderReadsServed = CutLeaderReadsServed,
             RingPartitionsReached = RingPartitionsReached,
             RingWritesAcknowledged = RingWritesAcknowledged,
+            HlcLeadsJudged = invariants.HlcLeadsJudged,
+            HighestHealthyHlcLeadMs = invariants.HighestHealthyHlcLeadMs,
             FinalTerm = finalViews.Count == 0 ? -1 : finalViews.Max(view => view.Term),
         };
     }
@@ -244,6 +246,11 @@ public sealed class RandomScenarioRunner
 
             if (node.LifecycleStatus == SimulationNodeLifecycleStatus.Paused)
                 node.Resume();
+
+            // Only a clock that is wrong now is corrected. The logical clock of a node that was fast
+            // stays ahead after this, and the recovery must work with such a node.
+            if (node.WallClock.OffsetMilliseconds != 0)
+                node.WallClock.JumpTo(TimeSpan.Zero);
 
             // A hung export stays armed, deliberately. Ending the hang is the library's job — the
             // per-step transfer timeout — and a heal phase that ended it would repair the state the
@@ -1119,7 +1126,9 @@ public sealed class RandomScenarioRunner
 
     /// <summary>
     /// True when nothing in the harness is impairing the cluster: every node runs, the wire is
-    /// perfect, and no store refuses writes.
+    /// perfect, no store refuses writes, and no clock keeps a node from leading. The clock counts after
+    /// its correction too: a node that was fast keeps a logical clock that its peers refuse, and a
+    /// transfer to it is refused for that reason.
     ///
     /// <para>Read from the cluster, not from the generator's fault table, so that a replayed plan
     /// reaches the same verdict as the drawn one.</para>
@@ -1127,7 +1136,8 @@ public sealed class RandomScenarioRunner
     private bool ClusterIsHealthy() =>
         cluster.Nodes.All(node => node.LifecycleStatus == SimulationNodeLifecycleStatus.Running)
         && cluster.Transport.IsHealthy
-        && cluster.Nodes.All(node => node.SimulatedWal is not { HasWriteFault: true });
+        && cluster.Nodes.All(node => node.SimulatedWal is not { HasWriteFault: true })
+        && !cluster.Nodes.Any(ClusterInvariantRunner.ClockKeepsFromLeading);
 
     /// <summary>
     /// Starts a client write at the leader and, while it is in flight, asks the leader to hand over
@@ -1732,6 +1742,12 @@ public sealed class RandomScenarioRunner
 
                 return true;
             }
+
+            // Whatever the node's state is: the clock belongs to the machine, so a crashed node restarts
+            // with it.
+            case RandomScenarioActionKind.JumpClock:
+                Node(action.Target!).WallClock.JumpTo(TimeSpan.FromMilliseconds(action.Value));
+                return true;
 
             default:
                 return true;

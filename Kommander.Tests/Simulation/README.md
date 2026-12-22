@@ -156,6 +156,19 @@ worth knowing about:
   A crashed simulated node can stay alive in the leader's view for the whole run, and at the
   production budget of 100,000 entries the leader never compacts past it.
 
+- The clock-jump sweep, `AGeneratedRunUnderClockJumps_HoldsEveryCheck`, runs with the others in
+  `DSTRandom`. `ClockJumpWeight` gives each node its own wall clock and draws `JumpClock`, forward and
+  backward, on the leader and on a follower, alone, across a restart, and across a pause.
+  `MaxClockOffsetMs` sets the limit under test. The rule `hlc-lead-bounded` judges each node whose wall
+  clock was right for the whole run: its logical clock must not lead that wall clock by more than the
+  limit plus the slack of a restore. Such a node must also never suspend its limit. Each run prints `jumps`, `leadsJudged` and `highestHealthyLeadMs`.
+  A pass with `leadsJudged` at zero tested nothing.
+
+  At most one node in a run goes ahead by more than the limit. The end of the jump corrects the wall
+  clock but not the logical clock, so that node stays impaired. Two such nodes of three are a majority
+  that the healthy node refuses, and the cluster then cannot converge until real time catches up. That
+  is a documented cost of the limit, not a defect.
+
 A plan artifact's header records every bound, and a replay rebuilds them from the file. A plan
 replayed at three steps per action is not the plan that failed at six.
 

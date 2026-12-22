@@ -196,6 +196,37 @@ public interface IRaftPartitionHost
     bool IsStopped => false;
 
     /// <summary>
+    /// True while this node must not lead because its wall clock is out of line with a majority of the
+    /// voters (<see cref="Kommander.Time.ClockOffsetMonitor.OutOfLine"/>). A leader reads it on its tick
+    /// and steps down; the election coordinator and the transfer receive path read it as a gate on
+    /// candidacy. Defaults to <see langword="false"/> for test hosts, which have no peers to measure.
+    /// </summary>
+    bool IsClockOutOfLine => false;
+
+    /// <summary>
+    /// True while this node accepts peer timestamps above <see cref="RaftConfiguration.MaxClockOffset"/>,
+    /// because its own log put its clock past the limit
+    /// (<see cref="Kommander.Time.ClockOffsetMonitor.IsLimitSuspended"/>). Defaults to
+    /// <see langword="false"/> for test hosts.
+    /// </summary>
+    bool IsClockLimitSuspended => false;
+
+    /// <summary>
+    /// True when the clock of <paramref name="endpoint"/> keeps it from leading under
+    /// <see cref="RaftConfiguration.MaxClockOffset"/>
+    /// (<see cref="Kommander.Time.ClockOffsetMonitor.CannotLeadUnderLimit"/>). A leader does not hand a
+    /// partition to such a node: it steps down before the target answers, and the other voters would
+    /// refuse the target.
+    /// </summary>
+    bool PeerClockForbidsLeading(string endpoint) => false;
+
+    /// <summary>
+    /// Reports one message refused by <see cref="Kommander.Consensus.PeerClockFence"/>, for the rate
+    /// limited log of the node. The counter is recorded by the fence itself.
+    /// </summary>
+    void NoteClockRefusal(string endpoint, string messageType, long leadMs) { }
+
+    /// <summary>
     /// Asks <paramref name="node"/> what became of a snapshot install on this partition
     /// (<paramref name="query"/> is a <see cref="SnapshotRequest.StatusQuery"/> request, not a chunk).
     /// The production adapter sends it over the same transport call as a chunk. The default answers

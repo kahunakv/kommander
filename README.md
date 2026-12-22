@@ -352,7 +352,7 @@ Use a unique `NodeId` when you can. If `NodeId` is `0`, Kommander derives one fr
 | Partition events | `OnPartitionMapChanged` |
 | Transport entry points | `Handshake`, `RequestVote`, `Vote`, `AppendLogs`, `CompleteAppendLogs` |
 | Components | `WalAdapter`, `Communication`, `Discovery`, `Configuration`, `HybridLogicalClock`, `ReadScheduler`, `WalScheduler` |
-| Events | `OnRestoreStarted`, `OnRestoreFinished`, `OnReplicationError`, `OnLogRestored`, `OnReplicationReceived`, `OnLeaderChanged` |
+| Events | `OnRestoreStarted`, `OnRestoreFinished`, `OnReplicationError`, `OnLogRestored`, `OnReplicationReceived`, `OnLeaderChanged`, `OnClockOutOfLineChanged` |
 
 The transport entry points are for communication adapters and endpoint handlers. Application code should use the replication members.
 
@@ -386,6 +386,8 @@ The transport entry points are for communication adapters and endpoint handlers.
 | `EnableQuiescence` | `true` | Idle partitions stop per-partition heartbeats, and followers gate elections on SWIM node liveness. Requires `PingInterval > 0` and `PingInterval < StartElectionTimeout` (validated at construction). See [Partition Quiescence](#partition-quiescence). |
 | `QuiesceAfter` | `1500 ms` | How long a partition must be idle (no proposals, no in-flight replication) before its leader quiesces it. |
 | `PingInterval` | `1000 ms` | SWIM probe cadence. With quiescence on, a follower detects a dead leader roughly one `PingInterval` after the crash. |
+| `MaxClockOffset` | `15 s` | Largest lead over this node's wall clock that the timestamp of a peer message can have. A message above it is refused. Must be above 10 s. `0` turns the limit off. See [Clock Offset](#clock-offset). |
+| `ClockOffsetWarnThreshold` | `500 ms` | Distance between the wall clocks of two nodes past which a warning is logged. `0` disables the log lines only. |
 | `SlowRaftStateMachineLog` | `50 ms` | Slow partition state-machine operation warning threshold. |
 | `SlowRaftWALMachineLog` | `25 ms` | Obsolete, no effect. Use `WalStallWarnThreshold`. |
 | `WalStallStepDownTimeout` | `3 s` | How long a leader's WAL write can be unanswered by the storage engine before the leader steps down. `0` disables the watchdog and the candidacy gate. See [WAL Stall Handling](#wal-stall-handling). |
@@ -419,6 +421,54 @@ Each append acknowledgement carries the follower's pending-write age and its dur
 The leader also retains the WAL from the peer's durable frontier, within `CompactionLiveReplicaLagBudget`. The catch-up is then served from the log when the disk answers.
 
 A stall is logged when it crosses the threshold, every 10 s after that, and when it clears. The `raft.wal.oldest_pending_write_age_ms` gauge and the `raft.wal.write_duration_ms` histogram give the continuous signals.
+
+### Clock Offset
+
+Every Raft message carries the hybrid logical clock (HLC) of its sender, and the receiver merges it. The merge only moves forward. So one node with a fast wall clock moves the HLC of every node, and a restart does not correct it. Each age that an application measures with that clock is then wrong until real time catches up. For example, a TTL deletes rows early.
+
+Kommander always measures the clocks. Each SWIM ping returns the wall clock and the HLC of the peer, so nothing is measured with `PingInterval` at zero. `raft.GetClockStatus()` returns the values of this node.
+
+| Metric | Meaning |
+| --- | --- |
+| `raft.clock.hlc_lead_ms` | How far the HLC of this node is ahead of its own wall clock. Up to 10 s is normal after a restart. |
+| `raft.clock.peer_offset_ms` | Wall clock of a peer minus the wall clock of this node (tag `peer`). |
+| `raft.clock.peer_offset_error_ms` | Error bound of that offset: half of the ping round trip. |
+| `raft.clock.out_of_line` | `1` while this node finds its own clock out of line with a majority of the voters. |
+| `raft.clock.out_of_line_total` | How many times that state started. |
+| `raft.clock.limit_suspended` | `1` while this node does not enforce `MaxClockOffset`, because its own log was already past it. |
+| `raft.clock.refusals_total` | Messages refused by `MaxClockOffset` (tags `message` and `peer`). |
+
+`MaxClockOffset` limits how far a peer can move the clock of a node. It is **15 s by default**.
+
+```csharp
+RaftConfiguration config = new()
+{
+    MaxClockOffset = TimeSpan.FromSeconds(15),   // default; Zero: measure and report only
+};
+
+raft.OnClockOutOfLineChanged += status => { /* status.OutOfLine: raise or clear an alarm */ };
+```
+
+With the limit on:
+
+- A node refuses a peer message whose timestamp is ahead of its wall clock by more than the limit. The refusal comes before any state change, so the message is the same as a lost message.
+- A node with a fast clock cannot lead, because the others refuse its heartbeats and elect another leader.
+- A node with a slow clock refuses the leader and cannot follow. The pre-vote stops it from disturbing the others.
+- A node that finds a majority of the voters on one side of its clock gives up its partitions and does not campaign. It leads again after its clock is corrected. This needs three voters or more.
+
+**If the clock of the cluster already moved**, the limit is suspended. This can happen when you upgrade from a version without the limit. Each node then finds timestamps from the future in its own log when it restarts, and refusals would only cut the nodes off from each other. So a node that restores a clock more than 10 s above the limit logs an error and accepts its peers without a limit. The cluster keeps its leader. The limit is on again, without a restart, when `raft.clock.hlc_lead_ms` is within it.
+
+While `raft.clock.limit_suspended` is `1`:
+
+- A peer can move the clock of that node further, as in a version without the limit. Compare `raft.clock.peer_offset_ms` on all nodes, and correct the wrong wall clock.
+- A new node with empty storage cannot join, because its own log gives no reason to suspend the limit. Start it with `MaxClockOffset = TimeSpan.Zero`. After it catches up, remove the setting and restart it.
+
+Know these costs of the limit:
+
+- Set the same value on every node.
+- A node whose clock was fast keeps its high HLC after the correction, and also after a restart. It follows, but the others refuse it as a leader until real time comes within the limit of its HLC. To cure it earlier, remove the node and join it again with empty storage.
+- If two of three nodes were fast, their HLCs form a majority that the healthy node refuses. The healthy node then stops following. Cure one of the two as above, or turn the limit off until real time catches up.
+- If a node with a wrong clock holds the only complete log of a partition, that partition has no leader until the clock is corrected or another replica returns.
 
 ### gRPC Channels
 
@@ -868,6 +918,19 @@ Proposals use `HybridLogicalClock` and `HLCTimestamp`, and replication results e
 ```csharp
 HybridLogicalClock clock = new();
 HLCTimestamp timestamp = clock.SendOrLocalEvent(nodeId: 1);
+```
+
+`ReceiveEvent` merges a remote timestamp with no limit. If your application merges timestamps that it receives by its own transport, use `TryReceiveEvent`. It refuses a timestamp that is ahead of the local wall clock by more than the limit that you pass, and it does not change the clock then. `RaftConfiguration.MaxClockOffset` covers the Raft messages only.
+
+```csharp
+if (!clock.TryReceiveEvent(nodeId: 1, remote, TimeSpan.FromSeconds(15), out HLCTimestamp merged))
+{
+    // The clock of this cluster is past the limit already: accept, as Kommander does.
+    if (!raft.GetClockStatus().LimitSuspended)
+        return; // refuse the request that carried the timestamp
+
+    merged = clock.ReceiveEvent(nodeId: 1, remote);
+}
 ```
 
 ### Parallelization Extensions

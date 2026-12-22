@@ -77,6 +77,8 @@ public sealed class ClusterInvariantRunner
         ClusterInvariantSet.CheckNoUnnecessarySnapshot(
             cluster.StepNumber, cluster.UnnecessarySnapshotImports);
 
+        CheckHlcLeadBounded(cluster);
+
         IReadOnlyList<RaftPartitionView> views =
             await cluster.GetPartitionViewsAsync(partitionId, cancellationToken).ConfigureAwait(false);
 
@@ -128,6 +130,73 @@ public sealed class ClusterInvariantRunner
     }
 
     /// <summary>
+    /// Rule <c>hlc-lead-bounded</c>: see <see cref="ClusterInvariantSet.HlcLeadBounded"/>. It judges only
+    /// the nodes that enforce a limit and whose wall clock was never moved. With the limit off the rule
+    /// makes no claim, because then the library makes none. Such a node must also never suspend its
+    /// limit: a suspension that starts without a cause opens the node to the next fast peer, and the lead
+    /// alone would show that only if one came.
+    /// </summary>
+    private void CheckHlcLeadBounded(SimulationCluster cluster)
+    {
+        if (!JudgeHlcLead)
+            return;
+
+        foreach (SimulationNode node in cluster.Nodes)
+        {
+            if (!node.HasLiveManager || node.WallClock.EverWrong)
+                continue;
+
+            TimeSpan limit = node.Manager.Configuration.MaxClockOffset;
+            if (limit <= TimeSpan.Zero)
+                continue;
+
+            long leadMs = node.HlcLeadMilliseconds;
+            HighestHealthyHlcLeadMs = Math.Max(HighestHealthyHlcLeadMs, leadMs);
+            HlcLeadsJudged++;
+
+            ClusterInvariantSet.CheckHlcLeadBounded(
+                cluster.StepNumber,
+                [new ClusterInvariantSet.NodeHlcLead(node.Endpoint, leadMs)],
+                (long)limit.TotalMilliseconds + RaftWriteAhead.HlcFloorSlackMs);
+
+            if (node.Manager.ClockMonitor.IsLimitSuspended())
+                throw new InvariantViolationException(
+                    ClusterInvariantSet.HlcLeadBounded,
+                    $"Step {cluster.StepNumber}: node '{node.Endpoint}' suspended its clock limit, and its wall clock was right for the whole run.",
+                    cluster.StepNumber,
+                    selectedEvent: null,
+                    lastValidSnapshot: null,
+                    failingSnapshot: null);
+        }
+    }
+
+    /// <summary>
+    /// False for a scenario that starts without the limit and turns it on later. There the clocks of
+    /// healthy nodes are past the bound on purpose.
+    /// </summary>
+    public bool JudgeHlcLead { get; init; } = true;
+
+    /// <summary>Readings that rule <c>hlc-lead-bounded</c> judged. Zero means that the rule never ran.</summary>
+    public long HlcLeadsJudged { get; private set; }
+
+    /// <summary>The highest HLC lead seen on a node whose wall clock was right, in milliseconds.</summary>
+    public long HighestHealthyHlcLeadMs { get; private set; }
+
+    /// <summary>
+    /// True when the clock of <paramref name="node"/> keeps it from leading while the limit is on: its
+    /// wall clock is wrong by more than the limit, or its logical clock still leads by more than that
+    /// after a correction. Its peers refuse its messages, so it is not part of a majority that can be
+    /// expected to elect a leader.
+    /// </summary>
+    internal static bool ClockKeepsFromLeading(SimulationNode node)
+    {
+        long limitMs = (long)node.Manager.Configuration.MaxClockOffset.TotalMilliseconds;
+
+        return limitMs > 0
+               && (Math.Abs(node.WallClock.OffsetMilliseconds) > limitMs || node.HlcLeadMilliseconds > limitMs);
+    }
+
+    /// <summary>
     /// Election timeouts (the configured upper bound) an available majority may stay leaderless
     /// before <see cref="ClusterInvariantSet.AvailableMajorityLeads"/> fires. See that rule for
     /// why forty.
@@ -174,6 +243,9 @@ public sealed class ClusterInvariantRunner
                 continue;
 
             if (stores.TryGetValue(node.Endpoint, out SimulatedWalPartitionSnapshot? store) && store.HasHole)
+                continue;
+
+            if (ClockKeepsFromLeading(node))
                 continue;
 
             candidates.Add(node);

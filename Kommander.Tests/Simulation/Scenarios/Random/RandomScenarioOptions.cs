@@ -233,6 +233,21 @@ public sealed record RandomScenarioOptions
     public int CrashDuringWritePercent { get; init; }
 
     /// <summary>
+    /// Weight of <see cref="RandomScenarioActionKind.JumpClock"/>. Zero by default, so the existing plans
+    /// do not change; the clock family turns it on. Above zero, the wall clocks count from simulated time
+    /// and every node measures the clocks of its peers (see
+    /// <see cref="Cluster.SimulationClusterOptions.ModelClockPings"/>).
+    /// </summary>
+    public int ClockJumpWeight { get; init; }
+
+    /// <summary>
+    /// The <see cref="RaftConfiguration.MaxClockOffset"/> of every node, in milliseconds. The default is
+    /// the default of the library, so every family runs with the limit that production has. Zero turns
+    /// the limit off.
+    /// </summary>
+    public int MaxClockOffsetMs { get; init; } = 15_000;
+
+    /// <summary>
     /// Applies the node configuration these options imply. One place, so the sweep, the shrinker
     /// and the regression replay cannot build a cluster that differs from the run they reproduce.
     /// </summary>
@@ -255,6 +270,8 @@ public sealed record RandomScenarioOptions
             ConfigureNode = ApplyTo,
             ModelSwimLiveness = EnableQuiescence,
             WalWriteLatencyMode = WalWriteLatencyMode,
+            SimulateWallClock = ClockJumpWeight > 0,
+            ModelClockPings = ClockJumpWeight > 0,
         };
 
         if (StartElectionTimeoutMs is { } startElection)
@@ -282,6 +299,8 @@ public sealed record RandomScenarioOptions
 
         if (EnableCheckQuorum)
             configuration.EnableCheckQuorum = true;
+
+        configuration.MaxClockOffset = TimeSpan.FromMilliseconds(MaxClockOffsetMs);
 
         if (EnableQuiescence)
         {
@@ -380,6 +399,8 @@ public sealed record RandomScenarioOptions
             ["walWriteLatencyMode"] = WalWriteLatencyMode.ToString(),
             ["slowDiskOnly"] = SlowDiskOnly.ToString(),
             ["crashDuringWritePercent"] = CrashDuringWritePercent.ToString(),
+            ["clockJumpWeight"] = ClockJumpWeight.ToString(),
+            ["maxClockOffsetMs"] = MaxClockOffsetMs.ToString(),
         };
 
     /// <summary>
@@ -446,6 +467,8 @@ public sealed record RandomScenarioOptions
             WalWriteLatencyMode = LatencyMode(parameters, "walWriteLatencyMode", defaults.WalWriteLatencyMode),
             SlowDiskOnly = Bool(parameters, "slowDiskOnly", defaults.SlowDiskOnly),
             CrashDuringWritePercent = Int(parameters, "crashDuringWritePercent", defaults.CrashDuringWritePercent),
+            ClockJumpWeight = Int(parameters, "clockJumpWeight", defaults.ClockJumpWeight),
+            MaxClockOffsetMs = Int(parameters, "maxClockOffsetMs", defaults.MaxClockOffsetMs),
         };
     }
 

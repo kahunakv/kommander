@@ -818,6 +818,55 @@ public static class ClusterInvariantSet
             $"{first.FirstRetainedElsewhere}. A backfill anchored at {first.HeldThrough + 1} would have been served.");
     }
 
+    /// <summary>
+    /// With <c>RaftConfiguration.MaxClockOffset</c> on, a node whose own wall clock is right never runs
+    /// its hybrid logical clock (HLC) further ahead of that wall clock than the limit plus the slack of
+    /// the restore floor.
+    ///
+    /// <para><b>Why this rule.</b> A Raft message carries the clock of its sender and the receiver merges
+    /// it, so one node with a fast wall clock can move the HLC of every node. Nothing else reports that:
+    /// all the clocks still agree, terms and logs stay correct, and every log rule passes. The harm is at
+    /// the application, whose TTLs and leases stop measuring time.</para>
+    ///
+    /// <para><b>Why the slack.</b> A restore whose log lacks its newest entry merges a bound that is up to
+    /// that much above the highest timestamp the node ever saw, and that merge has no limit on purpose. So
+    /// a node may lead by both together, once, for a legal reason.</para>
+    /// </summary>
+    public const string HlcLeadBounded = "hlc-lead-bounded";
+
+    /// <summary>
+    /// How far the HLC of one node leads its own wall clock. Give only nodes whose wall clock was right
+    /// for the whole run: a node keeps the highest value that its own clock ever had.
+    /// </summary>
+    /// <param name="Endpoint">The node.</param>
+    /// <param name="LeadMilliseconds">Its HLC minus its wall clock, 0 when the HLC does not lead.</param>
+    public sealed record NodeHlcLead(string Endpoint, long LeadMilliseconds);
+
+    /// <summary>
+    /// Checks <see cref="HlcLeadBounded"/> for the nodes in <paramref name="leads"/>.
+    /// </summary>
+    /// <param name="stepNumber">The step the readings were taken at.</param>
+    /// <param name="leads">The readings.</param>
+    /// <param name="boundMilliseconds">The limit plus the slack of the restore floor.</param>
+    public static void CheckHlcLeadBounded(
+        int stepNumber,
+        IReadOnlyList<NodeHlcLead> leads,
+        long boundMilliseconds)
+    {
+        foreach (NodeHlcLead lead in leads)
+        {
+            if (lead.LeadMilliseconds <= boundMilliseconds)
+                continue;
+
+            throw Violation(
+                HlcLeadBounded,
+                stepNumber,
+                $"Step {stepNumber}: the hybrid logical clock of node '{lead.Endpoint}' leads its own wall " +
+                $"clock by {lead.LeadMilliseconds} ms, and the bound is {boundMilliseconds} ms. The wall " +
+                $"clock of this node was right for the whole run, so a peer moved its clock.");
+        }
+    }
+
     private static InvariantViolationException Violation(string name, int stepNumber, string message) =>
         new(name, message, stepNumber, selectedEvent: null, lastValidSnapshot: null, failingSnapshot: null);
 }

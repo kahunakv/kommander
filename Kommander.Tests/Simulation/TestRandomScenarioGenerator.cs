@@ -325,7 +325,8 @@ public sealed class TestRandomScenarioGenerator
                 or RandomScenarioActionKind.ReadAtNode
                 or RandomScenarioActionKind.ReadAtCutLeader
                 or RandomScenarioActionKind.RingPartitionWrite
-                or RandomScenarioActionKind.CrashDuringWrite)
+                or RandomScenarioActionKind.CrashDuringWrite
+                or RandomScenarioActionKind.JumpClock)
                 continue;
 
             // FastDisk and FreeDisk arrive as heals, which the age bound also emits, so every kind
@@ -369,6 +370,62 @@ public sealed class TestRandomScenarioGenerator
         Assert.NotEmpty(quiesced);
         Assert.All(late, action => Assert.NotEqual(Observation().Leader, action.Target));
         Assert.All(quiesced, action => Assert.Equal(Observation().Leader, action.Target));
+    }
+
+    /// <summary>
+    /// The clock family changes the plan only when its weight is set. With the default weight a plan holds no
+    /// clock jump and draws the same actions as before the kind existed. With a weight, every jump is
+    /// corrected, jumps go in both directions, and the plan text gives the action back.
+    /// </summary>
+    [Fact]
+    public void TheClockJumpWeight_ChangesThePlanOnlyWhenSet()
+    {
+        RandomScenarioGenerator unset = new(new SimulationRandom(20261221), new RandomScenarioOptions());
+        RandomScenarioGenerator explicitDefaults = new(
+            new SimulationRandom(20261221),
+            new RandomScenarioOptions { ClockJumpWeight = 0, MaxClockOffsetMs = 0 });
+        RandomScenarioGenerator weighted = new(
+            new SimulationRandom(20261221),
+            new RandomScenarioOptions { ClockJumpWeight = 20, MaxClockOffsetMs = 15_000 });
+
+        List<RandomScenarioAction> drawn = [];
+
+        for (int index = 0; index < 2_000; index++)
+        {
+            RandomScenarioAction plain = unset.Next(Observation());
+
+            Assert.Equal(plain, explicitDefaults.Next(Observation()));
+            Assert.NotEqual(RandomScenarioActionKind.JumpClock, plain.Kind);
+
+            drawn.Add(weighted.Next(Observation()));
+        }
+
+        drawn.AddRange(weighted.HealAll());
+
+        List<RandomScenarioAction> jumps = drawn
+            .Where(action => action.Kind == RandomScenarioActionKind.JumpClock)
+            .ToList();
+
+        // At most one node of a run is ever ahead by more than the limit. See RandomScenarioGenerator.
+        Assert.Single(jumps.Where(action => action.Value > 15_000).Select(action => action.Target).Distinct());
+        Assert.Contains(jumps, action => action.Value is > 0 and <= 15_000);
+        Assert.Contains(jumps, action => action.Value < 0);
+
+        RandomScenarioVocabulary vocabulary = RandomScenarioVocabulary.Instance;
+        HashSet<string> open = [];
+
+        foreach (RandomScenarioAction jump in jumps)
+        {
+            if (jump.Value != 0)
+                Assert.True(open.Add(vocabulary.FaultKeyOf(jump)!), $"{jump.Describe()} starts a jump that is still open.");
+            else
+                Assert.True(open.Remove(vocabulary.RepairKeyOf(jump)!), $"{jump.Describe()} corrects a clock that is right.");
+
+            Assert.Contains($"{jump.Target} offsetMs={jump.Value}", jump.Describe());
+            Assert.Equal(jump, Assert.Single(ScenarioPlan.Parse<RandomScenarioActionKind>([jump.Describe()])));
+        }
+
+        Assert.Empty(open);
     }
 
     /// <summary>

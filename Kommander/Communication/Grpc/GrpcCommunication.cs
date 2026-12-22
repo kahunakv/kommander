@@ -987,7 +987,7 @@ public class GrpcCommunication : ICommunication
             GrpcPingResponse response = await client
                 .PingAsync(grpcRequest, new CallOptions(metadata, cancellationToken: cancellationToken))
                 .ResponseAsync.ConfigureAwait(false);
-            return new Gossip.PingResponse(response.Alive, response.Incarnation);
+            return new Gossip.PingResponse(response.Alive, response.Incarnation) { PhysicalTimeMs = response.PhysicalTimeMs, HlcTimeMs = response.HlcTimeMs };
         }
         catch (Exception ex)
         {

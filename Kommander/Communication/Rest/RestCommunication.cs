@@ -266,7 +266,7 @@ public class RestCommunication : ICommunication
                 .ConfigureAwait(false);
 
             return response is not null
-                ? new Gossip.PingResponse(response.Alive, response.Incarnation)
+                ? new Gossip.PingResponse(response.Alive, response.Incarnation) { PhysicalTimeMs = response.PhysicalTimeMs, HlcTimeMs = response.HlcTimeMs }
                 : new Gossip.PingResponse(false, 0);
         }
         catch (Exception e)

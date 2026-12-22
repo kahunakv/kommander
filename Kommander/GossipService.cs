@@ -7,6 +7,7 @@ using GossipPingReqRequest = Kommander.Gossip.PingReqRequest;
 using GossipPingReqResponse = Kommander.Gossip.PingReqResponse;
 using Kommander.Logging;
 using Kommander.System;
+using Kommander.Time;
 using Microsoft.Extensions.Logging;
 
 namespace Kommander;
@@ -17,6 +18,10 @@ namespace Kommander;
 /// <see cref="ReceiveGossip"/> (inbound gossip message), <see cref="GossipAsync"/> (periodic
 /// gossip round), <see cref="ReceivePing"/> / <see cref="ReceivePingReq"/> (SWIM probes),
 /// and <see cref="PingAsync"/> (outbound probe round).
+/// <para>
+/// Each direct ping also measures the peer's wall clock (<see cref="SendPingAsync"/>) for the
+/// <see cref="ClockOffsetMonitor"/>.
+/// </para>
 /// <para>
 /// Callers access liveness state through the <see cref="Liveness"/> property;
 /// <see cref="RaftManager.Liveness"/> is a forwarding property pointing here.
@@ -35,6 +40,8 @@ internal sealed class GossipService
     private readonly Action<string> wakePartitionsForLeader;
     private readonly RaftConfiguration configuration;
     private readonly string localEndpoint;
+    private readonly HybridLogicalClock clock;
+    private readonly ClockOffsetMonitor clockMonitor;
     private readonly ILogger<IRaft> logger;
 
     internal GossipService(
@@ -45,6 +52,8 @@ internal sealed class GossipService
         Action<string> wakePartitionsForLeader,
         RaftConfiguration configuration,
         string localEndpoint,
+        HybridLogicalClock clock,
+        ClockOffsetMonitor clockMonitor,
         ILogger<IRaft> logger)
     {
         this.communication = communication;
@@ -54,6 +63,8 @@ internal sealed class GossipService
         this.wakePartitionsForLeader = wakePartitionsForLeader;
         this.configuration = configuration;
         this.localEndpoint = localEndpoint;
+        this.clock = clock;
+        this.clockMonitor = clockMonitor;
         this.logger = logger;
     }
 
@@ -182,8 +193,7 @@ internal sealed class GossipService
 
         try
         {
-            GossipPingResponse resp = await communication.SendPing(
-                manager, new RaftNode(endpoint), new GossipPingRequest(localEndpoint), cts.Token).ConfigureAwait(false);
+            GossipPingResponse resp = await SendPingAsync(manager, new RaftNode(endpoint), cts.Token).ConfigureAwait(false);
 
             if (!resp.Alive)
                 return false;
@@ -202,7 +212,31 @@ internal sealed class GossipService
         long incarnation = Liveness.GetSelfIncarnation();
         if (Liveness.GetState(localEndpoint) >= MemberLivenessState.Suspect)
             incarnation = Liveness.RefuteSuspicion(localEndpoint);
-        return new GossipPingResponse(true, incarnation);
+        return new GossipPingResponse(true, incarnation) { PhysicalTimeMs = clock.PhysicalTimeMs, HlcTimeMs = clock.CurrentL };
+    }
+
+    /// <summary>
+    /// Sends one direct ping and gives the peer's wall clock from the answer to the
+    /// <see cref="ClockOffsetMonitor"/>. Every direct ping goes through here, whatever asked for it: each
+    /// one is a request with a direct answer, so each one is a valid measurement.
+    /// <para>The round trip comes from the monotonic tick source, because a wall clock that steps while
+    /// the ping is out would otherwise put the step in the error bound.</para>
+    /// </summary>
+    private async Task<GossipPingResponse> SendPingAsync(RaftManager manager, RaftNode target, CancellationToken cancellationToken)
+    {
+        long sentTicks = configuration.TickSource.GetTimestamp();
+        long sentPhysicalMs = clock.PhysicalTimeMs;
+
+        GossipPingResponse response = await communication.SendPing(
+            manager, target, new GossipPingRequest(localEndpoint), cancellationToken).ConfigureAwait(false);
+
+        if (response.Alive)
+        {
+            TimeSpan roundTrip = configuration.TickSource.GetElapsedTime(sentTicks, configuration.TickSource.GetTimestamp());
+            clockMonitor.RecordPing(target.Endpoint, sentPhysicalMs, roundTrip, response.PhysicalTimeMs, response.HlcTimeMs);
+        }
+
+        return response;
     }
 
     internal async Task<GossipPingReqResponse> ReceivePingReq(
@@ -219,8 +253,7 @@ internal sealed class GossipService
 
         try
         {
-            GossipPingResponse resp = await communication.SendPing(
-                manager, targetNode, new GossipPingRequest(localEndpoint), cts.Token).ConfigureAwait(false);
+            GossipPingResponse resp = await SendPingAsync(manager, targetNode, cts.Token).ConfigureAwait(false);
             return new GossipPingReqResponse(resp.Alive);
         }
         catch
@@ -234,6 +267,10 @@ internal sealed class GossipService
         IReadOnlyList<string> newlyDead = Liveness.AdvanceExpiry(DateTimeOffset.UtcNow, configuration.SuspicionTimeout);
         foreach (string deadEndpoint in newlyDead)
             wakePartitionsForLeader(deadEndpoint);
+
+        // Before the early returns: the age of the last measurements and the end of a refusal episode
+        // are judged also in a round that pings nobody.
+        clockMonitor.Evaluate();
 
         ClusterMembership membership = getCoordinator().GetMembership();
         if (membership.MembershipVersion == 0)
@@ -255,8 +292,7 @@ internal sealed class GossipService
             cts.CancelAfter(configuration.PingTimeout);
             try
             {
-                GossipPingResponse resp = await communication.SendPing(
-                    manager, target, new GossipPingRequest(localEndpoint), cts.Token).ConfigureAwait(false);
+                GossipPingResponse resp = await SendPingAsync(manager, target, cts.Token).ConfigureAwait(false);
                 alive = resp.Alive;
                 incarnation = resp.Incarnation;
             }

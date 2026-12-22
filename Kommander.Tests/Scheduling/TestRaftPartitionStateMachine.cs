@@ -1619,9 +1619,10 @@ public class TestRaftPartitionStateMachine
     // ── Elapsed-time gates measured on a monotonic clock, not HLC subtraction ─────────────
 
     /// <summary>
-    /// Repro: a follower whose leader sends a heartbeat stamped ONE HOUR in the future (its clock is
-    /// skewed ahead) used to have its election timeout frozen — <c>currentTime - lastHeartbeat</c> read
-    /// ≈0 for the whole hour because the local HLC absorbed the future physical time. With the monotonic
+    /// Repro: a follower whose leader sends a heartbeat stamped 14 seconds in the future (its clock is
+    /// skewed ahead, by less than <see cref="RaftConfiguration.MaxClockOffset"/>) used to have its election
+    /// timeout frozen — <c>currentTime - lastHeartbeat</c> read
+    /// ≈0 for the whole skew because the local HLC absorbed the future physical time. With the monotonic
     /// clock the follower measures true local elapsed silence and fails over on time, even while the HLC
     /// stays frozen. Drives the real election gate in <see cref="RaftPartitionStateMachine.CheckPartitionLeadershipAsync"/>.
     /// </summary>
@@ -1639,11 +1640,12 @@ public class TestRaftPartitionStateMachine
         CapturingReplySink sink = new();
         RaftPartitionStateMachine sm = new(host, wal, sink, NullLogger<IRaft>.Instance);
 
-        // Leader node-b heartbeats with an HLC one hour ahead — this jumps our local HLC forward and
+        // Leader node-b heartbeats with an HLC 14 s ahead — this jumps our local HLC forward and
         // anchors lastHeartbeat to that far-future value, while lastHeartbeatTicks records local now (T0).
         HLCTimestamp localNow = host.HybridLogicalClock.TrySendOrLocalEvent(host.LocalNodeId);
-        HLCTimestamp futureLeaderTs = new(host.LocalNodeId, localNow.L + 3_600_000, 0); // +1 hour in ms
+        HLCTimestamp futureLeaderTs = new(host.LocalNodeId, localNow.L + 14_000, 0); // longer than any election timeout
         await sm.AppendLogsAsync("node-b", term: 1, futureLeaderTs, logs: null);
+        Assert.Equal(futureLeaderTs.L, host.HybridLogicalClock.CurrentL); // merged, not refused by the clock limit
 
         // Precondition: the HLC-based elapsed measure is frozen — it reads well under the election
         // timeout even though (as we're about to assert) real local time has advanced far past it.
@@ -1685,8 +1687,9 @@ public class TestRaftPartitionStateMachine
         RaftPartitionStateMachine sm = new(host, wal, sink, NullLogger<IRaft>.Instance);
 
         HLCTimestamp localNow = host.HybridLogicalClock.TrySendOrLocalEvent(host.LocalNodeId);
-        HLCTimestamp futureLeaderTs = new(host.LocalNodeId, localNow.L + 3_600_000, 0);
+        HLCTimestamp futureLeaderTs = new(host.LocalNodeId, localNow.L + 14_000, 0);
         await sm.AppendLogsAsync("node-b", term: 1, futureLeaderTs, logs: null);
+        Assert.Equal(futureLeaderTs.L, host.HybridLogicalClock.CurrentL); // merged, not refused by the clock limit
         host.ClearObservations();
 
         // Advance only a small fraction of the election timeout on the monotonic clock.

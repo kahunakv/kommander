@@ -213,6 +213,7 @@ internal sealed class RaftSystemCoordinator : IDisposable
             systemConfiguration,
             manager.SendTransferLeadershipSuggestion,
             manager.Liveness,
+            endpoint => manager.ClockMonitor.CannotLeadUnderLimit(endpoint),
             manager.Configuration,
             manager.LocalEndpoint,
             logger);

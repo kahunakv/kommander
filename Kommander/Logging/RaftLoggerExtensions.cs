@@ -632,4 +632,53 @@ public static partial class RaftLoggerExtensions
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "[{LocalEndpoint}/{PartitionId}/{State}] No leader for {LeaderlessMs}ms (over {Multiple}x EndElectionTimeout): denying {Kind} to {Endpoint} Term={Term}: {Reason}")]
     public static partial void LogWarnLeaderlessDenyingVote(this ILogger<IRaft> logger, string localEndpoint, int partitionId, RaftNodeState state, long leaderlessMs, int multiple, string kind, string endpoint, long term, string reason);
+
+    // ── Clock offset (ClockOffsetMonitor, ElectionCoordinator) ────────────
+    // Node-level lines carry no partition: the clock belongs to the node. The lines that close an
+    // episode are warnings as well, so a host that filters at Warning sees the end of it.
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "[{LocalEndpoint}] The wall clock of {Endpoint} is {OffsetMs} ms {Direction} the wall clock of this node (error at most {ErrorMs} ms, threshold {ThresholdMs} ms). One of the two clocks is wrong: compare the raft.clock.peer_offset_ms gauge on all nodes")]
+    public static partial void LogWarnPeerClockOffset(this ILogger<IRaft> logger, string localEndpoint, string endpoint, long offsetMs, string direction, long errorMs, long thresholdMs);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "[{LocalEndpoint}] The wall clock of {Endpoint} is in line with this node again: offset {OffsetMs} ms (error at most {ErrorMs} ms)")]
+    public static partial void LogWarnPeerClockOffsetReturned(this ILogger<IRaft> logger, string localEndpoint, string endpoint, long offsetMs, long errorMs);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "[{LocalEndpoint}] The hybrid logical clock of this node is {LeadMs} ms ahead of its wall clock, more than the slack of a restore: a timestamp from a node with a fast wall clock moved it, or the wall clock of this node is slow. Ages measured with this clock are wrong until real time catches up")]
+    public static partial void LogWarnHlcLead(this ILogger<IRaft> logger, string localEndpoint, long leadMs);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "[{LocalEndpoint}] The hybrid logical clock of this node follows its wall clock again: lead {LeadMs} ms")]
+    public static partial void LogWarnHlcLeadReturned(this ILogger<IRaft> logger, string localEndpoint, long leadMs);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "[{LocalEndpoint}] Refused a {MessageType} from {Endpoint}: its timestamp is {LeadMs} ms ahead of the wall clock of this node (MaxClockOffset {Limit}). Further refusals from this peer are summarised every {IntervalSeconds} s")]
+    public static partial void LogWarnClockRefusalOpened(this ILogger<IRaft> logger, string localEndpoint, string messageType, string endpoint, long leadMs, TimeSpan limit, long intervalSeconds);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "[{LocalEndpoint}] Still refusing messages from {Endpoint} for their timestamp: {Recent} in the last {RecentSeconds} s, {Total} in total; last {MessageType}, {LeadMs} ms ahead of the wall clock")]
+    public static partial void LogWarnClockRefusalContinues(this ILogger<IRaft> logger, string localEndpoint, string endpoint, long recent, long recentSeconds, long total, string messageType, long leadMs);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "[{LocalEndpoint}] No longer refusing messages from {Endpoint} for their timestamp: {Total} refused over {Seconds} s, largest lead {MaxLeadMs} ms")]
+    public static partial void LogWarnClockRefusalClosed(this ILogger<IRaft> logger, string localEndpoint, string endpoint, long total, long seconds, long maxLeadMs);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "[{LocalEndpoint}] The wall clock of this node is {Direction} the clocks of {Count} of {Voters} voters by more than MaxClockOffset {Limit}: this node is the one that is out of line. It gives up leadership and does not campaign until its clock is corrected")]
+    public static partial void LogErrorClockOutOfLine(this ILogger<IRaft> logger, string localEndpoint, string direction, int count, int voters, TimeSpan limit);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "[{LocalEndpoint}] The wall clock of this node is no longer out of line with a majority of the voters: it can lead again")]
+    public static partial void LogWarnClockBackInLine(this ILogger<IRaft> logger, string localEndpoint);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "[{LocalEndpoint}] The log of this node holds a timestamp {LeadMs} ms ahead of its wall clock: the clock of this cluster moved before the restart, or the wall clock of this node is slow. MaxClockOffset {Limit} is suspended on this node, so a peer can move its clock further, until the lead is within the limit. Correct the wrong wall clock: compare the raft.clock.peer_offset_ms gauge on all nodes")]
+    public static partial void LogErrorClockLimitSuspended(this ILogger<IRaft> logger, string localEndpoint, long leadMs, TimeSpan limit);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "[{LocalEndpoint}] MaxClockOffset {Limit} is no longer suspended on this node: its hybrid logical clock is {LeadMs} ms ahead of its wall clock")]
+    public static partial void LogWarnClockLimitResumed(this ILogger<IRaft> logger, string localEndpoint, long leadMs, TimeSpan limit);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "[{LocalEndpoint}/{PartitionId}/{State}] The wall clock of this node is out of line with a majority of the voters: stepping down in term {CurrentTerm} and notifying {Successor}")]
+    public static partial void LogWarnClockStepDown(this ILogger<IRaft> logger, string localEndpoint, int partitionId, RaftNodeState state, long currentTerm, string successor);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "[{LocalEndpoint}/{PartitionId}/{State}] Deferring candidacy: the wall clock of this node is out of line with a majority of the voters; yielding every round until it is corrected")]
+    public static partial void LogWarnClockHoldsCandidacy(this ILogger<IRaft> logger, string localEndpoint, int partitionId, RaftNodeState state);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "[{LocalEndpoint}/{PartitionId}/{State}] Ignoring TransferLeadership from {Endpoint} Term={Term}: the wall clock of this node is out of line with a majority of the voters")]
+    public static partial void LogWarnTransferRefusedClockOutOfLine(this ILogger<IRaft> logger, string localEndpoint, int partitionId, RaftNodeState state, string endpoint, long term);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "[{LocalEndpoint}/{PartitionId}/{State}] Not transferring leadership to {Endpoint}: its wall clock is out of line with this node by more than MaxClockOffset")]
+    public static partial void LogWarnTransferTargetClockOutOfLine(this ILogger<IRaft> logger, string localEndpoint, int partitionId, RaftNodeState state, string endpoint);
 }

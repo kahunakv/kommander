@@ -290,4 +290,19 @@ public enum RandomScenarioActionKind
     /// disk behind it.</para>
     /// </summary>
     CrashDuringWrite,
+
+    /// <summary>
+    /// Step the wall clock of one node to <c>Value</c> milliseconds from the right time. Positive is
+    /// ahead, negative is behind, and zero corrects the clock, so the kind is its own heal.
+    ///
+    /// <para><b>Why.</b> Until this action every simulated node read one clock, so no run reached a node
+    /// with the wrong time. A Raft message carries the clock of its sender and the receiver merges it: one
+    /// fast node moved the clock of every node, with no limit, and no rule about the log could see it.
+    /// The rule <c>hlc-lead-bounded</c> does now.</para>
+    ///
+    /// <para>A correction does not undo a forward jump on the node itself. A hybrid logical clock never
+    /// goes back, so the node keeps the high value until the right time reaches it, also after a restart.
+    /// That state is part of what the action is for.</para>
+    /// </summary>
+    JumpClock,
 }

@@ -748,7 +748,7 @@ public sealed class RaftService : Rafter.RafterBase
             return Task.FromResult(new GrpcPingResponse { Alive = false });
 
         GossipPingResponse resp = manager.ReceivePing(new GossipPingRequest(request.SenderEndpoint));
-        return Task.FromResult(new GrpcPingResponse { Alive = resp.Alive, Incarnation = resp.Incarnation });
+        return Task.FromResult(new GrpcPingResponse { Alive = resp.Alive, Incarnation = resp.Incarnation, PhysicalTimeMs = resp.PhysicalTimeMs, HlcTimeMs = resp.HlcTimeMs });
     }
 
     /// <summary>

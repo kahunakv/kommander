@@ -38,6 +38,8 @@ public sealed class RandomScenarioVocabulary : ScenarioVocabulary<RandomScenario
             $" {action.Target} writes={action.Value}",
         RandomScenarioActionKind.SlowDisk or RandomScenarioActionKind.CrashDuringWrite =>
             $" {action.Target} latencyMs={action.Value}",
+        RandomScenarioActionKind.JumpClock =>
+            $" {action.Target} offsetMs={action.Value}",
         RandomScenarioActionKind.HangSnapshotExport =>
             $" {action.Target} exports={action.Value}",
         _ => action.Target is null ? string.Empty : $" {action.Target}",
@@ -65,6 +67,9 @@ public sealed class RandomScenarioVocabulary : ScenarioVocabulary<RandomScenario
         RandomScenarioActionKind.DuplicateLink when action.Value > 1 =>
             $"duplicate/{action.Target}->{action.Secondary}",
 
+        // The same two roles: an offset is the damage, zero is the correction.
+        RandomScenarioActionKind.JumpClock when action.Value != 0 => $"clock/{action.Target}",
+
         _ => null,
     };
 
@@ -84,6 +89,8 @@ public sealed class RandomScenarioVocabulary : ScenarioVocabulary<RandomScenario
 
         RandomScenarioActionKind.DuplicateLink when action.Value <= 1 =>
             $"duplicate/{action.Target}->{action.Secondary}",
+
+        RandomScenarioActionKind.JumpClock when action.Value == 0 => $"clock/{action.Target}",
 
         _ => null,
     };

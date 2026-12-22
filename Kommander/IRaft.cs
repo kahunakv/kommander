@@ -162,6 +162,39 @@ public interface IRaft
     public event Action<System.ClusterMembership>? OnMembershipChanged;
 
     /// <summary>
+    /// Fired when this node finds that its own wall clock is out of line with a majority of the voters by
+    /// more than <see cref="RaftConfiguration.MaxClockOffset"/>, and again when that ends. Read
+    /// <see cref="RaftClockStatus.OutOfLine"/> of the argument to tell the two apart.
+    /// <para>While the node is out of line it gives up the partitions it leads, does not campaign and
+    /// refuses a leadership transfer. It keeps answering its peers. The host can use the event to raise an
+    /// alarm, to stop work that depends on the wall clock, or to stop the process.</para>
+    /// <para>Never fired with <see cref="RaftConfiguration.MaxClockOffset"/> off, nor in a cluster of fewer
+    /// than three voters: there, no majority without this node exists, and the node cannot know which
+    /// clock is wrong.</para>
+    /// <para><b>Threading:</b> fires on the failure detector's ping loop. Handlers must be quick. An
+    /// exception from a handler is logged and dropped.</para>
+    /// <para>A default member (it never fires) so hosts and test doubles that implement this interface
+    /// themselves keep compiling; <see cref="RaftManager"/> overrides it.</para>
+    /// </summary>
+    public event Action<RaftClockStatus>? OnClockOutOfLineChanged
+    {
+        add { }
+        remove { }
+    }
+
+    /// <summary>
+    /// What this node knows about its clock: how far its hybrid logical clock runs ahead of its wall
+    /// clock, and the offset of each peer's wall clock with its error bound. Meant for the host's node
+    /// statistics. It works with <see cref="RaftConfiguration.MaxClockOffset"/> off too, and it is the way to
+    /// choose a value for that option. Safe from any thread; see <see cref="RaftClockStatus"/> for how to
+    /// read the values.
+    /// <para>A default member (answering <see cref="RaftClockStatus.Unknown"/>) so hosts and test doubles
+    /// that implement this interface themselves keep compiling; <see cref="RaftManager"/> overrides
+    /// it.</para>
+    /// </summary>
+    public RaftClockStatus GetClockStatus() => RaftClockStatus.Unknown;
+
+    /// <summary>
     /// Returns a point-in-time snapshot of the current committed cluster membership.
     /// The returned object is immutable; it will not reflect future changes.
     /// </summary>

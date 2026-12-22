@@ -321,6 +321,13 @@ internal sealed class SnapshotInstaller
             return new RaftResponse(RaftResponseType.None, RaftOperationStatus.Errored, -1);
         }
 
+        // Clock fence: refuse the snapshot before the leader adoption and the import when the merge below
+        // would move this node's clock past MaxClockOffset (see PeerClockFence). The sender reads the
+        // refusal as a failed install and retries on its own back-off. A sender that predates SenderTime
+        // sends zero, which never leads.
+        if (host.RefusesClockOf(leaderEndpoint, request.SenderTime, PeerClockFence.Snapshot))
+            return new RaftResponse(RaftResponseType.None, RaftOperationStatus.Errored, -1);
+
         // The term of the entry the checkpoint boundary is stamped with. For a legacy sender we have no
         // authoritative last-included term, so fall back to our local current term (old behaviour).
         long boundaryTerm = legacy ? coreState.CurrentTerm : request.LastIncludedTerm;

@@ -358,6 +358,10 @@ public class TestGrpcTransport
 
         Assert.True(resp.Alive, "healthy node must respond Alive=true");
         Assert.True(resp.Incarnation >= 0, $"incarnation must be non-negative, got {resp.Incarnation}");
+
+        // Both nodes read the clock of this machine.
+        Assert.InRange(resp.PhysicalTimeMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 60_000, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        Assert.True(resp.HlcTimeMs > 0, "the answer must carry the logical clock");
     }
 
     /// <summary>

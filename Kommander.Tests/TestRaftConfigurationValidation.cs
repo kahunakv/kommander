@@ -26,6 +26,36 @@ public class TestRaftConfigurationValidation
         Assert.Contains("LeadershipBarrierTimeout", ex.Message);
     }
 
+    // ── MaxClockOffset: off, or above the lead that a restore can cause ───────
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(1, false)]
+    [InlineData(10_000, false)]
+    [InlineData(10_001, true)]
+    [InlineData(-1, false)]
+    public void Validate_MaxClockOffset_IsOffOrAboveTheRestoreSlack(int milliseconds, bool valid)
+    {
+        RaftConfiguration cfg = new() { MaxClockOffset = TimeSpan.FromMilliseconds(milliseconds) };
+
+        if (valid)
+        {
+            cfg.Validate();
+            return;
+        }
+
+        RaftException ex = Assert.Throws<RaftException>(cfg.Validate);
+        Assert.Contains("MaxClockOffset", ex.Message);
+    }
+
+    [Fact]
+    public void Validate_NegativeClockOffsetWarnThreshold_Throws()
+    {
+        RaftConfiguration cfg = new() { ClockOffsetWarnThreshold = TimeSpan.FromMilliseconds(-1) };
+        RaftException ex = Assert.Throws<RaftException>(cfg.Validate);
+        Assert.Contains("ClockOffsetWarnThreshold", ex.Message);
+    }
+
     // ── PingInterval >= StartElectionTimeout with quiescence on → throws ──────
 
     [Fact]

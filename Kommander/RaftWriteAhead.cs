@@ -173,7 +173,14 @@ public sealed class RaftWriteAhead
     // serialized executor path.
     private long persistedHlcFloorL;
 
-    private const long HlcFloorSlackMs = 10_000;
+    /// <summary>
+    /// How far the persisted HLC bound runs ahead of the entry timestamp that wrote it. The restore
+    /// fallback merges that bound, so this is also the largest lead over the wall clock that a healthy
+    /// node can have. <see cref="RaftConfiguration.Validate"/> refuses a
+    /// <see cref="RaftConfiguration.MaxClockOffset"/> that is not above it: a smaller limit would refuse
+    /// the messages of a healthy node after that fallback.
+    /// </summary>
+    internal const long HlcFloorSlackMs = 10_000;
 
     /// <summary>
     /// Advances the durable HLC high-water mark when an observed entry timestamp reaches the
@@ -255,6 +262,11 @@ public sealed class RaftWriteAhead
     /// <c>F</c> with the entries, so a partition the node hosts again restores without a bound. The cache
     /// keeps <c>F</c> either way, so the write path writes no new bound until an observation reaches it.
     /// </para>
+    /// <para>
+    /// <b>No limit here.</b> <see cref="RaftConfiguration.MaxClockOffset"/> does not apply to the local
+    /// log. A merged value that is past the limit suspends the limit on this node, see
+    /// <see cref="Kommander.Time.ClockOffsetMonitor.NoteRestoredClock"/>.
+    /// </para>
     /// </summary>
     private void MergeRestoredHlcFloor(HLCTimestamp restoredMax)
     {
@@ -267,11 +279,15 @@ public sealed class RaftWriteAhead
                 manager.LocalEndpoint, partition.PartitionId, restoredMax.L, floorL, HlcFloorSlackMs);
             KommanderMetrics.RecordRestoreHlcFloorFallback(partition.PartitionId);
             manager.HybridLogicalClock.ReceiveEvent(manager.LocalNodeId, new HLClockMessage(floorL, 0u));
+            manager.ClockMonitor.NoteRestoredClock(floorL);
             return;
         }
 
         if (restoredMax.L > 0)
+        {
             manager.HybridLogicalClock.ReceiveEvent(manager.LocalNodeId, new HLClockMessage(restoredMax.L, restoredMax.C));
+            manager.ClockMonitor.NoteRestoredClock(restoredMax.L);
+        }
     }
 
     // ── Contiguous-presence frontier ─────────────────────────────────────────────────────────────

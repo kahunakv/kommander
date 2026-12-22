@@ -223,6 +223,10 @@ public static class RaftSafetyOptionAudit
         [nameof(RaftConfiguration.DeadMemberEvictionGrace)] = RaftOptionKind.Liveness,
         [nameof(RaftConfiguration.EnableAutoRejoin)] = RaftOptionKind.Liveness,
         [nameof(RaftConfiguration.PingInterval)] = RaftOptionKind.Liveness,
+        // Safety: with it off, one fast wall clock moves the clock of every node, and an application that
+        // measures a TTL or a lease with that clock deletes data or ends the lease early.
+        [nameof(RaftConfiguration.MaxClockOffset)] = RaftOptionKind.Safety,
+        [nameof(RaftConfiguration.ClockOffsetWarnThreshold)] = RaftOptionKind.Diagnostics,
         [nameof(RaftConfiguration.EnableLeaderBalancer)] = RaftOptionKind.Performance,
         [nameof(RaftConfiguration.EnableLoadReports)] = RaftOptionKind.Diagnostics,
         [nameof(RaftConfiguration.LoadReportsEnabled)] = RaftOptionKind.Derived,
@@ -283,6 +287,7 @@ public static class RaftSafetyOptionAudit
         nameof(RaftConfiguration.LostAcknowledgedEntriesPolicy),
         nameof(RaftConfiguration.EnableCheckQuorum),
         nameof(RaftConfiguration.ApplicationDurabilityProvider),
+        nameof(RaftConfiguration.MaxClockOffset),
         nameof(RaftConfiguration.BackfillEnabled),
         nameof(RaftConfiguration.SnapshotRescueMaxConsecutiveCycles),
         nameof(RaftConfiguration.SnapshotRescueProbeInterval),
@@ -399,6 +404,19 @@ public static class RaftSafetyOptionAudit
                 "Compaction is bounded by the WAL checkpoint alone. An application that has not "
                 + "durably applied an entry below that checkpoint cannot replay it after a crash.",
                 IsShippedDefault: true));
+        }
+
+        if (configuration.MaxClockOffset <= TimeSpan.Zero)
+        {
+            deviations.Add(new(
+                nameof(RaftConfiguration.MaxClockOffset),
+                RaftOptionKind.Safety,
+                configuration.MaxClockOffset.ToString(),
+                "a limit above 10 seconds, such as the default of 15 seconds",
+                "One node with a fast wall clock moves the hybrid logical clock of every node. An "
+                + "application that measures a TTL or a lease with that clock then expires data early, "
+                + "and a restart does not correct the clock.",
+                IsShippedDefault: false));
         }
 
         // ── Liveness ──────────────────────────────────────────────────────────

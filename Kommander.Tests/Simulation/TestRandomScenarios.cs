@@ -578,6 +578,47 @@ public sealed class TestRandomScenarios
     }
 
     /// <summary>
+    /// The options of the clock sweep: a limit of 15 s on every node, and jumps of one node's wall clock
+    /// in both directions. Public so a plan replay or a probe can rebuild the same run.
+    /// </summary>
+    public static RandomScenarioOptions ClockJumpOptions => new()
+    {
+        ClockJumpWeight = 20,
+        MaxClockOffsetMs = 15_000,
+        TransferLeadershipWeight = 6,
+    };
+
+    /// <summary>
+    /// The clock family: one node at a time has the wrong wall clock, by up to a month in both directions.
+    ///
+    /// <para><b>Why.</b> In every other family all nodes read one clock, so no run could reach the state
+    /// where a peer's timestamp is wrong. One fast node moved the hybrid logical clock of every node, and
+    /// every rule about logs, terms and leaders still passed. Rule <c>hlc-lead-bounded</c> judges the clocks
+    /// themselves. The other rules judge what the refusals cost: a refused heartbeat starts an election,
+    /// and a slow node that refuses its leader campaigns without end.</para>
+    ///
+    /// <para>A corrected node keeps its high logical clock, so most runs end with a member that follows and
+    /// cannot lead. The final convergence checks cover that member too.</para>
+    /// </summary>
+    [Theory]
+    [Trait("Category", "DSTRandom")]
+    [MemberData(nameof(Seeds))]
+    public async Task AGeneratedRunUnderClockJumps_HoldsEveryCheck(ulong seed)
+    {
+        RandomScenarioReport report = await RunSeedAsync(
+            seed, ClockJumpOptions, TestContext.Current.CancellationToken);
+
+        Assert.True(report.InvariantChecks > 0, "The run checked no invariants.");
+        Assert.True(
+            report.HlcLeadsJudged > 0 || report.CountOf(RandomScenarioActionKind.JumpClock) > 0,
+            "The run moved no clock and judged none.");
+
+        output.WriteLine(
+            $"seed={seed} jumps={report.Actions.Count(action => action is { Kind: RandomScenarioActionKind.JumpClock, Value: not 0 })} " +
+            $"leadsJudged={report.HlcLeadsJudged} highestHealthyLeadMs={report.HighestHealthyHlcLeadMs}");
+    }
+
+    /// <summary>
     /// A generated plan replays from the artifact a failure would leave behind.
     ///
     /// <para>The check the whole failure report depends on. A plan is written, read back, and
