@@ -1299,13 +1299,35 @@ public static class KommanderMetrics
     /// <summary>
     /// Registers a RocksDB WAL engine so its write-stall state feeds the
     /// <c>raft.wal.delayed_write_rate</c> / <c>raft.wal.write_stalled</c> observable gauges.
-    /// Called automatically by the <see cref="Kommander.WAL.RocksDbWAL"/> constructor; weak
-    /// references let disposed engines be collected without unregistration.
+    /// Called automatically by the <see cref="Kommander.WAL.RocksDbWAL"/> constructor, as its last
+    /// step: the gauges read the native handle of every engine registered here, so an instance whose
+    /// construction can still fail must not be registered yet. Weak references let disposed engines
+    /// be collected without unregistration.
     /// </summary>
     internal static void RegisterWalEngine(Kommander.WAL.RocksDbWAL wal)
     {
         lock (_walEngineLock)
             _registeredWalEngines.Add(new WeakReference<Kommander.WAL.RocksDbWAL>(wal));
+    }
+
+    /// <summary>
+    /// For tests: how many registered engines on <paramref name="enginePath"/> the gauges would read
+    /// through their native handle. It must be 0 once every WAL on that directory is disposed or has
+    /// failed to construct; anything else means the next metrics read calls into a freed engine, which
+    /// ends the process with SIGSEGV rather than an exception a test could catch.
+    /// </summary>
+    internal static int CountOpenWalEngines(string enginePath)
+    {
+        int count = 0;
+
+        lock (_walEngineLock)
+        {
+            foreach (WeakReference<Kommander.WAL.RocksDbWAL> wr in _registeredWalEngines)
+                if (wr.TryGetTarget(out Kommander.WAL.RocksDbWAL? wal) && wal.IsEngineOpen && wal.EnginePath == enginePath)
+                    count++;
+        }
+
+        return count;
     }
 
     private static IEnumerable<Measurement<long>> MeasureWalDelayedWriteRates() =>

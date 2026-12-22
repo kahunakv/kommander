@@ -517,11 +517,6 @@ public class RocksDbWAL : IWAL, IDisposable
 
         metadataColumnFamily = db.GetColumnFamily("metadata");
 
-        // Registered (weakly) for the raft.wal.delayed_write_rate / raft.wal.write_stalled gauges,
-        // so an engine-level write stall in the Raft path is visible in ordinary node telemetry
-        // rather than only inside the RocksDB LOG file.
-        KommanderMetrics.RegisterWalEngine(this);
-
         WarnIfSharedBudgetStarvesFlushUnit(sharedResources, tuning);
 
         RocksDbSyncLedger.ReadStatus ledgerStatus;
@@ -586,6 +581,16 @@ public class RocksDbWAL : IWAL, IDisposable
             db.Dispose();
             throw;
         }
+
+        // Registered (weakly) for the raft.wal.delayed_write_rate / raft.wal.write_stalled gauges,
+        // so an engine-level write stall in the Raft path is visible in ordinary node telemetry
+        // rather than only inside the RocksDB LOG file.
+        //
+        // Must stay the last statement. Every catch above disposes the engine without marking it
+        // closed, and the registry keeps the abandoned instance reachable until the next garbage
+        // collection: registered any earlier, a metrics read in that window calls into the freed
+        // native handle and the process dies with SIGSEGV.
+        KommanderMetrics.RegisterWalEngine(this);
     }
 
 
@@ -644,6 +649,15 @@ public class RocksDbWAL : IWAL, IDisposable
     /// <see cref="RaftException"/> in that state; the next write-path failure retries the reopen.
     /// </summary>
     private volatile bool engineClosed;
+
+    /// <summary>The on-disk directory of this engine: <c>{path}/{revision}</c>. Exposed for tests.</summary>
+    internal string EnginePath => enginePath;
+
+    /// <summary>
+    /// False once the engine handle is no longer usable; see <see cref="engineClosed"/>. The gauge
+    /// readers touch the native handle whenever this is true. Exposed for tests.
+    /// </summary>
+    internal bool IsEngineOpen => !engineClosed;
 
     /// <summary>The exception of the most recent write-path failure; consumed by <see cref="TryRecoverEngineAfterFailure"/>.</summary>
     private Exception? lastStorageFailure;
