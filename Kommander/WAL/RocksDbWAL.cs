@@ -167,7 +167,8 @@ public class RocksDbWAL : IWAL, IDisposable
     /// (<c>GetLastCheckpointFromMeta</c> + <c>Math.Max</c> staged into the batch), and two overlapping
     /// same-partition checkpoint writers could otherwise regress the recorded id if their <c>db.Write</c>
     /// calls complete out of order. Checkpoints are rare (once per checkpoint interval), so the hot append
-    /// path keeps full concurrency.</para>
+    /// path keeps full concurrency, as long as the exclusive hold stays short: it must never grow with the
+    /// number of rows since the last checkpoint (see <see cref="WalkCheckpointPrefix"/>).</para>
     /// </summary>
     private readonly ReaderWriterLockSlim writeGuard = new(LockRecursionPolicy.NoRecursion);
 
@@ -276,6 +277,13 @@ public class RocksDbWAL : IWAL, IDisposable
     /// </summary>
     internal Action<int, long>? OnCommitFrontierAdvanceForTesting;
 
+    /// <summary>
+    /// Test-only hook fired after the engine applied a batch and before the sync ledger attests it. A
+    /// throw from it models a ledger that fails: the rows are on disk and the write reports a failure.
+    /// Null (no-op) in production.
+    /// </summary>
+    internal Action? OnBatchLandedForTesting;
+
     private readonly ILogger<IRaft> logger;
 
     private readonly WriteOptions writeOptions;
@@ -313,6 +321,15 @@ public class RocksDbWAL : IWAL, IDisposable
     /// test prove that the batched path ran, not only that the frontier decisions came out right.
     /// </summary>
     internal long MarkerHeadersPrefetched => Interlocked.Read(ref markerHeadersPrefetched);
+
+    private long checkpointIdsLookedUp;
+
+    /// <summary>
+    /// For tests: number of ids that the prefix check of a checkpoint looked up in the log. The check
+    /// holds the exclusive side of <see cref="writeGuard"/>, so this count is what every other append
+    /// waits for, and unlike a duration it is the same on every machine.
+    /// </summary>
+    internal long CheckpointIdsLookedUp => Interlocked.Read(ref checkpointIdsLookedUp);
 
     /// <summary>
     /// Opens a RocksDB WAL at <paramref name="path"/>/<paramref name="revision"/>.
@@ -962,6 +979,7 @@ public class RocksDbWAL : IWAL, IDisposable
             // closed; the reopened engine reloads them from its metadata CF, which reflects exactly
             // what was replayed.
             commitFrontierCache.Clear();
+            frontierProvenRows.Clear();
             compactionFloorCache.Clear();
             ackedPresenceCache.Clear();
             maxLogCache.Clear();
@@ -1115,6 +1133,7 @@ public class RocksDbWAL : IWAL, IDisposable
     private void WriteAttested(WriteBatch batch, WriteOptions options)
     {
         db.Write(batch, options);
+        OnBatchLandedForTesting?.Invoke();
 
         if (ReferenceEquals(options, SynchronousWriteOptions))
             AttestBatch(batch);
@@ -1960,6 +1979,12 @@ public class RocksDbWAL : IWAL, IDisposable
 
             int frontierLocksHeld = 0;
 
+            void ReleaseFrontierLocks()
+            {
+                while (frontierLocksHeld > 0)
+                    Monitor.Exit(CommitFrontierLock(advancing![--frontierLocksHeld]));
+            }
+
             try
             {
             if (advancing is not null)
@@ -1998,6 +2023,7 @@ public class RocksDbWAL : IWAL, IDisposable
                             GetCommitFrontier(partitionId), new Dictionary<long, RaftLogType> { [log.Id] = log.Type });
 
                     WriteAttested(checkpointBatch, effectiveOptions);
+                    NoteRowLanded(partitionId, log.Id, log.Type);
                     RaiseMaxLogCache(partitionId, log.Id);
 
                     return RaftOperationStatus.Success;
@@ -2011,8 +2037,9 @@ public class RocksDbWAL : IWAL, IDisposable
                     if (log.Id <= frontier)
                         return RaftOperationStatus.Success;
 
+                    long passedCheckpoint = -1;
                     (long advanced, bool absorbed) = TryAdvanceFrontierFor(
-                        partitionId, columnFamilyHandle, frontier, log, stagedProposed: null, stagedResolved: null);
+                        partitionId, columnFamilyHandle, frontier, log, stagedRows: null, ref passedCheckpoint);
 
                     if (absorbed)
                     {
@@ -2020,7 +2047,7 @@ public class RocksDbWAL : IWAL, IDisposable
                         // rewrite — the write-amplification fix this frontier exists for.
                         PutAttested(CommitFrontierKey(partitionId), Encoding.UTF8.GetBytes(advanced.ToString()),
                                     metadataColumnFamily, effectiveOptions);
-                        RaiseCommitFrontierCache(partitionId, advanced);
+                        NoteFrontierAdvance(partitionId, frontier, advanced, passedCheckpoint);
                         CommitMarkersAbsorbed++;
                         return RaftOperationStatus.Success;
                     }
@@ -2028,12 +2055,13 @@ public class RocksDbWAL : IWAL, IDisposable
                     if (advanced > frontier)
                     {
                         // Partial catch-up: the marker still writes its full row, but the certified
-                        // prefix advance is persisted alongside it so re-anchoring converges.
+                        // prefix advance is persisted alongside it so re-anchoring converges. The row
+                        // stands above the new frontier, which proves nothing about it.
                         using WriteBatch commitBatch = new();
                         PutLogToBatch(commitBatch, partitionId, log, columnFamilyHandle);
                         PutCommitFrontierToBatch(commitBatch, partitionId, advanced);
                         WriteAttested(commitBatch, effectiveOptions);
-                        RaiseCommitFrontierCache(partitionId, advanced);
+                        NoteFrontierAdvance(partitionId, frontier, advanced, passedCheckpoint);
                         RaiseMaxLogCache(partitionId, log.Id);
                         return RaftOperationStatus.Success;
                     }
@@ -2062,6 +2090,7 @@ public class RocksDbWAL : IWAL, IDisposable
                         ArrayPool<byte>.Shared.Return(rented);
                 }
 
+                NoteRowLanded(partitionId, log.Id, log.Type);
                 NoteShardBytesWritten(size);
                 RaiseMaxLogCache(partitionId, log.Id);
 
@@ -2145,6 +2174,10 @@ public class RocksDbWAL : IWAL, IDisposable
             // max-log cache raise after the batch lands.
             Dictionary<int, long>? stagedMaxByPartition = null;
 
+            // What each partition's part of the batch changes about the rows its frontier proves, noted
+            // once the batch lands. Null for the common append, whose rows all stand above the frontier.
+            List<LandedRows>? landed = null;
+
             foreach ((ColumnFamilyHandle key, Dictionary<int, List<RaftLog>> raftLogs) in plan)
             {
                 foreach (KeyValuePair<int, List<RaftLog>> kv in raftLogs)
@@ -2153,12 +2186,14 @@ public class RocksDbWAL : IWAL, IDisposable
                     long frontier = GetCommitFrontier(partitionId);
                     long pendingFrontier = frontier;
 
-                    // Rows staged in THIS batch, split by resolution state: the frontier probes read
-                    // the CF, which cannot see rows still staged in the write batch, so staged rows
-                    // count via these sets. A later staging of the same id replaces its membership,
-                    // mirroring RocksDB's last-put-wins within a batch.
-                    HashSet<long>? stagedProposed = null;
-                    HashSet<long>? stagedResolved = null;
+                    long passedCheckpoint = -1;
+                    long lowestStaged = long.MaxValue;
+
+                    // Rows staged in THIS batch, with their types: the frontier probes read the CF,
+                    // which cannot see rows still staged in the write batch, so staged rows count via
+                    // this map. A later staging of the same id replaces its type, mirroring RocksDB's
+                    // last-put-wins within a batch.
+                    Dictionary<long, RaftLogType>? stagedRows = null;
 
                     // One batched read of the markers' target headers instead of a point read per marker.
                     using MarkerHeaderPrefetch? prefetched = PrefetchMarkerHeaders(partitionId, key, kv.Value, frontier);
@@ -2172,7 +2207,7 @@ public class RocksDbWAL : IWAL, IDisposable
                                 continue;
 
                             (long advanced, bool absorbed) = TryAdvanceFrontierFor(
-                                partitionId, key, pendingFrontier, log, stagedProposed, stagedResolved, prefetched);
+                                partitionId, key, pendingFrontier, log, stagedRows, ref passedCheckpoint, prefetched);
                             pendingFrontier = advanced;
                             if (absorbed)
                             {
@@ -2187,20 +2222,15 @@ public class RocksDbWAL : IWAL, IDisposable
                         if (log.Id > stagedMaxByPartition.GetValueOrDefault(partitionId, -1))
                             stagedMaxByPartition[partitionId] = log.Id;
 
-                        if (log.Type is RaftLogType.Proposed or RaftLogType.ProposedCheckpoint)
-                        {
-                            (stagedProposed ??= []).Add(log.Id);
-                            stagedResolved?.Remove(log.Id);
-                        }
-                        else
-                        {
-                            (stagedResolved ??= []).Add(log.Id);
-                            stagedProposed?.Remove(log.Id);
-                        }
+                        (stagedRows ??= [])[log.Id] = log.Type;
+                        lowestStaged = Math.Min(lowestStaged, log.Id);
                     }
 
                     if (pendingFrontier > frontier)
                         (frontierAdvances ??= new())[partitionId] = pendingFrontier;
+
+                    if (pendingFrontier > frontier || lowestStaged <= frontier)
+                        (landed ??= []).Add(new LandedRows(partitionId, frontier, pendingFrontier, passedCheckpoint, stagedRows));
                 }
             }
 
@@ -2248,10 +2278,21 @@ public class RocksDbWAL : IWAL, IDisposable
 
             WriteAttested(writeBatch, effectiveOptions);
 
-            if (frontierAdvances is not null)
+            if (landed is not null)
             {
-                foreach ((int partitionId, long value) in frontierAdvances)
-                    RaiseCommitFrontierCache(partitionId, value);
+                foreach (LandedRows rows in landed)
+                    NoteFrontierAdvance(rows.PartitionId, rows.From, rows.To, rows.PassedCheckpoint);
+
+                // The rows are noted under one frontier lock at a time, after the locks of the advances
+                // are released: a partition here can sort below one that is still locked. The write guard
+                // stays held, so no checkpoint reads the proof in between.
+                ReleaseFrontierLocks();
+
+                foreach (LandedRows rows in landed)
+                {
+                    if (rows.Rows is not null)
+                        NoteRowsLanded(rows.PartitionId, rows.Rows);
+                }
             }
 
             if (acknowledgedPresence is not null)
@@ -2275,10 +2316,20 @@ public class RocksDbWAL : IWAL, IDisposable
 
             return RaftOperationStatus.Success;
             }
+            catch
+            {
+                // The batch can be on disk although the write failed (the sync ledger refused it), and
+                // nothing then says which rows it left at or below a frontier.
+                ReleaseFrontierLocks();
+
+                foreach ((int partitionId, List<RaftLog> _) in logs)
+                    ForgetProvenRows(partitionId);
+
+                throw;
+            }
             finally
             {
-                for (int i = frontierLocksHeld - 1; i >= 0; i--)
-                    Monitor.Exit(CommitFrontierLock(advancing![i]));
+                ReleaseFrontierLocks();
 
                 if (exclusive)
                     writeGuard.ExitWriteLock();
@@ -3411,7 +3462,8 @@ public class RocksDbWAL : IWAL, IDisposable
     /// deliberately strict: nothing else attests where the log's compacted prefix ended, so a partition
     /// whose checkpoint metadata was truncated away withholds advances (and logs) rather than certifying
     /// an unknown prefix. Runs under the exclusive write guard (checkpoint batches only), so the walk
-    /// cannot race appends.</para>
+    /// cannot race appends, and every append of the engine waits for it: see
+    /// <see cref="WalkCheckpointPrefix"/> for how it avoids a read of the whole interval.</para>
     /// </summary>
     private void StageLastCheckpointAdvance(
         WriteBatch writeBatch,
@@ -3440,6 +3492,15 @@ public class RocksDbWAL : IWAL, IDisposable
     /// <summary>
     /// Feeds <paramref name="scan"/> the rows up to <paramref name="checkpointId"/>, each with the type
     /// it will have once the current batch lands.
+    ///
+    /// <para>These are every row since the last checkpoint, which can be a million rows and more, and the
+    /// caller holds the exclusive write guard. A walk that read them all stopped the appends of every
+    /// partition for 0.2 s at 571,300 entries, and for up to 0.7 s on a busy node. So the rows that the
+    /// commit frontier proves (see <see cref="ProvenRows"/>) pass without a read, and only the others are
+    /// read: usually the few above the frontier.</para>
+    ///
+    /// <para>The proof is about the rows before the batch, so the rows of the batch inside the proven
+    /// span count too. When they leave the answer open, the span is read.</para>
     /// </summary>
     private void WalkCheckpointPrefix(
         ref CheckpointPrefixScan scan,
@@ -3449,18 +3510,96 @@ public class RocksDbWAL : IWAL, IDisposable
         long commitFrontier,
         Dictionary<long, RaftLogType> staged)
     {
-        // Bounded at the checkpoint: the scan needs nothing above it, and the step past the last
+        if (frontierProvenRows.TryGetValue(partitionId, out ProvenRows proof))
+        {
+            // The proof ends at the frontier as it is before the batch, which is what the cache holds.
+            long first = Math.Max(proof.Above + 1, scan.NextId);
+            long last = Math.Min(GetCommitFrontier(partitionId), checkpointId);
+
+            if (first <= last && TryGetProvenHighestCheckpoint(proof, first, last, staged, out long highestCheckpoint))
+            {
+                WalkRows(ref scan, partitionId, columnFamilyHandle, first - 1, commitFrontier, staged);
+                if (scan.NextId < first)
+                    return;
+
+                scan.PassProvenRows(last, highestCheckpoint);
+            }
+        }
+
+        WalkRows(ref scan, partitionId, columnFamilyHandle, checkpointId, commitFrontier, staged);
+    }
+
+    /// <summary>
+    /// Finds the highest checkpoint row in [<paramref name="first"/>, <paramref name="last"/>], a span
+    /// that <paramref name="proof"/> covers, as the walk would find it with the rows of the batch
+    /// (<paramref name="staged"/>) in place. The result is below <paramref name="first"/> when the span
+    /// has none.
+    ///
+    /// <para>Returns false when the answer needs a read: the highest checkpoint row that the proof knows
+    /// stands above the span, the batch replaces that row with another type, or the batch puts a
+    /// <c>ProposedCheckpoint</c> row in the span, which can stop the walk. A <c>Proposed</c> row there
+    /// stops nothing, because it stands at or below the frontier and reads as committed.</para>
+    /// </summary>
+    private static bool TryGetProvenHighestCheckpoint(
+        ProvenRows proof, long first, long last, Dictionary<long, RaftLogType> staged, out long highestCheckpoint)
+    {
+        highestCheckpoint = proof.HighestCheckpoint;
+        if (highestCheckpoint > last)
+            return false;
+
+        long stagedHighest = -1;
+        bool highestReplaced = false;
+
+        foreach ((long id, RaftLogType type) in staged)
+        {
+            if (id < first || id > last)
+                continue;
+
+            if (type == RaftLogType.ProposedCheckpoint)
+                return false;
+
+            if (type == RaftLogType.CommittedCheckpoint)
+                stagedHighest = Math.Max(stagedHighest, id);
+            else if (id == highestCheckpoint)
+                highestReplaced = true;
+        }
+
+        if (highestReplaced && stagedHighest < highestCheckpoint)
+            return false;
+
+        highestCheckpoint = Math.Max(highestCheckpoint, stagedHighest);
+        return true;
+    }
+
+    /// <summary>
+    /// Reads the rows from the next id of <paramref name="scan"/> through <paramref name="last"/> and
+    /// feeds them to it, until it refuses one. The rows do not fill the block cache: nothing reads them
+    /// again soon, and the first walk after an open can be long enough to evict the blocks of the tail.
+    /// </summary>
+    private void WalkRows(
+        ref CheckpointPrefixScan scan,
+        int partitionId,
+        ColumnFamilyHandle columnFamilyHandle,
+        long last,
+        long commitFrontier,
+        Dictionary<long, RaftLogType> staged)
+    {
+        if (scan.NextId > last)
+            return;
+
+        // Bounded at the last id: the scan needs nothing above it, and the step past the last
         // verified row must not pay for whatever lies there (after a truncating snapshot install
         // that is a run of point tombstones the length of the deleted suffix).
-        using BoundedIterator bounded = NewBoundedIterator(columnFamilyHandle, partitionId, checkpointId + 1);
+        using BoundedIterator bounded = NewBoundedIterator(columnFamilyHandle, partitionId, last + 1, fillCache: false);
         Iterator iterator = bounded.Iterator!;
         Span<byte> seekKey = stackalloc byte[LogKeyWidth];
         BuildLogKey(seekKey, partitionId, scan.NextId);
         iterator.Seek(seekKey);
 
-        while (scan.NextId <= checkpointId)
+        while (scan.NextId <= last)
         {
             long expected = scan.NextId;
+            Interlocked.Increment(ref checkpointIdsLookedUp);
 
             while (!IteratorEnded(iterator) && KeyBelongsToPartition(iterator.GetKeySpan(), partitionId)
                    && ParseLogIdFromKey(iterator.GetKeySpan()) < expected)
@@ -3588,6 +3727,8 @@ public class RocksDbWAL : IWAL, IDisposable
                 else
                     DeleteLastCheckpointFromBatch(repairBatch, partitionId);
 
+                // The frontier may have passed absent ids that only the old last checkpoint certified.
+                ForgetProvenRows(partitionId);
                 WriteAttested(repairBatch, writeOptions);
 
                 logger.LogWarnLastCheckpointRepaired(partitionId, lastCheckpoint, unresolved, repaired);
@@ -3643,6 +3784,9 @@ public class RocksDbWAL : IWAL, IDisposable
     //    history began with a snapshot or backfill re-anchor through the bounded catch-up walk in
     //    TryAdvanceFrontierFor, which passes only row-resolved entries and compacted ids the
     //    persisted checkpoint certifies — see its summary.
+    //  * So the frontier also proves which rows are PRESENT, and a checkpoint relies on it instead of
+    //    a read of its whole interval. That holds only for the advances that this instance made: see
+    //    ProvenRows for what ends it.
     //  * An older binary that ignores the frontier key reads absorbed entries as Proposed. That is
     //    the conservative direction: restore reconstructs a lower commit frontier and the leader
     //    re-supply / current-term re-commit paths deliver the entries, the same recovery the
@@ -3742,11 +3886,136 @@ public class RocksDbWAL : IWAL, IDisposable
         writeBatch.Put(CommitFrontierKey(partitionId), Encoding.UTF8.GetBytes(value.ToString()), cf: metadataColumnFamily);
 
     /// <summary>
-    /// Raises the cached frontier monotonically. Used after a successful advancing write; a raise
-    /// can never certify more than the value that was just made durable.
+    /// Records a frontier advance after the write that carries it landed: the frontier moved from
+    /// <paramref name="from"/> to <paramref name="to"/>, and <paramref name="passedCheckpoint"/> is the
+    /// highest checkpoint row that the advance read on its way (-1 for none). Does nothing when the
+    /// frontier did not move. Runs under the partition's <see cref="commitFrontierLocks"/> entry.
+    ///
+    /// <para>The cached frontier only rises here, so it can never certify more than the value that was
+    /// just made durable. Only the first advance records where the proof starts (see
+    /// <see cref="ProvenRows"/>); each later one continues from the end of the previous one.</para>
     /// </summary>
-    private void RaiseCommitFrontierCache(int partitionId, long value) =>
-        commitFrontierCache.AddOrUpdate(partitionId, static (_, v) => v, static (_, old, v) => Math.Max(old, v), value);
+    private void NoteFrontierAdvance(int partitionId, long from, long to, long passedCheckpoint)
+    {
+        if (to <= from)
+            return;
+
+        if (!frontierProvenRows.TryGetValue(partitionId, out ProvenRows proof))
+            frontierProvenRows[partitionId] = new ProvenRows(from, passedCheckpoint);
+        else if (passedCheckpoint > proof.HighestCheckpoint)
+            frontierProvenRows[partitionId] = proof with { HighestCheckpoint = passedCheckpoint };
+
+        commitFrontierCache.AddOrUpdate(partitionId, static (_, v) => v, static (_, old, v) => Math.Max(old, v), to);
+    }
+
+    /// <summary>
+    /// What the commit frontier F of one partition proves about the rows below it, so that a checkpoint
+    /// does not have to read them. Every id above both <paramref name="Above"/> and the last checkpoint,
+    /// up to F, has a row, and the type that a read returns for that row is resolved (a <c>Proposed</c>
+    /// row at or below F reads as <c>Committed</c>). <paramref name="HighestCheckpoint"/> is the highest
+    /// of these ids whose row is a <c>CommittedCheckpoint</c>. Without one, it is a value at or below
+    /// <paramref name="Above"/> or the last checkpoint.
+    ///
+    /// <para><b>Why it holds.</b> An advance reads each row that it passes, and it passes an id without a
+    /// row only at or below the last checkpoint (see <see cref="TryAdvanceFrontierFor"/>). The first
+    /// advance since the open records the frontier it started from as <paramref name="Above"/>. Nothing
+    /// on disk says how a persisted frontier got to its value: an older release, a truncation or a
+    /// boundary can leave it above ids without a row.</para>
+    ///
+    /// <para><b>What ends it.</b></para>
+    /// <list type="bullet">
+    ///   <item>A truncation, a boundary install or a repair that lowers the last checkpoint, the
+    ///     compaction floor or the frontier. An absent id that the frontier passed can then stand above
+    ///     the last checkpoint, and the highest checkpoint row can be gone. The proof ends before the
+    ///     batch is written, because a batch can land and still report a failure (the sync ledger), and
+    ///     the retry then finds no row to delete and no checkpoint to lower.</item>
+    ///   <item>A row that lands at or below F and that is a <c>ProposedCheckpoint</c>, which reads as
+    ///     unresolved at any id, or that replaces the highest checkpoint row with another type.</item>
+    ///   <item>A write that reports a failure, for each of its partitions, because its rows can be on disk.</item>
+    ///   <item>A partition delete, and a reopen of the engine.</item>
+    /// </list>
+    ///
+    /// <para>The loss of a proof costs reads and nothing else: the next checkpoint reads the rows that the
+    /// frontier covered until then, and the next advance starts a new proof.</para>
+    /// </summary>
+    private readonly record struct ProvenRows(long Above, long HighestCheckpoint);
+
+    /// <summary>
+    /// What one partition's part of a batch did to its commit frontier, kept until the batch lands. The
+    /// frontier moves from <paramref name="From"/> to <paramref name="To"/> (equal when it does not
+    /// move). <paramref name="PassedCheckpoint"/> is the highest checkpoint row that the advances read on
+    /// their way (-1 for none). <paramref name="Rows"/> holds the rows that the batch puts, with their types.
+    /// </summary>
+    private readonly record struct LandedRows(
+        int PartitionId, long From, long To, long PassedCheckpoint, Dictionary<long, RaftLogType>? Rows);
+
+    /// <summary>
+    /// The proof of each partition whose frontier advanced since the engine was opened: see
+    /// <see cref="ProvenRows"/>. Changed under the partition's <see cref="commitFrontierLocks"/> entry,
+    /// and read under the exclusive side of <see cref="writeGuard"/>, where no write runs. Like the
+    /// probes of the frontier, it relies on the single writer per partition that the WAL scheduler gives.
+    /// </summary>
+    private readonly ConcurrentDictionary<int, ProvenRows> frontierProvenRows = new();
+
+    /// <summary>
+    /// Ends the proof of a partition. Callers that hold a frontier lock of another partition must release
+    /// it first: see <see cref="commitFrontierLocks"/> for the lock order.
+    /// </summary>
+    private void ForgetProvenRows(int partitionId)
+    {
+        lock (CommitFrontierLock(partitionId))
+            frontierProvenRows.TryRemove(partitionId, out _);
+    }
+
+    /// <summary>
+    /// Updates the proof after one row landed outside a frontier advance. The common append lands above
+    /// the frontier, takes no lock and changes nothing.
+    /// </summary>
+    private void NoteRowLanded(int partitionId, long id, RaftLogType type)
+    {
+        if (id > GetCommitFrontier(partitionId))
+            return;
+
+        lock (CommitFrontierLock(partitionId))
+            NoteRowBelowFrontier(partitionId, id, type);
+    }
+
+    /// <summary>
+    /// Updates the proof after a batch put <paramref name="rows"/> for the partition, once the frontier
+    /// advance of the batch is noted.
+    /// </summary>
+    private void NoteRowsLanded(int partitionId, Dictionary<long, RaftLogType> rows)
+    {
+        lock (CommitFrontierLock(partitionId))
+        {
+            long frontier = GetCommitFrontier(partitionId);
+
+            foreach ((long id, RaftLogType type) in rows)
+            {
+                if (id <= frontier)
+                    NoteRowBelowFrontier(partitionId, id, type);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Updates the proof for one row that landed at or below the frontier: a checkpoint row can be the new
+    /// highest one, and any other row can end the proof. Runs under the partition's
+    /// <see cref="commitFrontierLocks"/> entry.
+    /// </summary>
+    private void NoteRowBelowFrontier(int partitionId, long id, RaftLogType type)
+    {
+        if (!frontierProvenRows.TryGetValue(partitionId, out ProvenRows proof) || id <= proof.Above)
+            return;
+
+        if (type == RaftLogType.CommittedCheckpoint)
+        {
+            if (id > proof.HighestCheckpoint)
+                frontierProvenRows[partitionId] = proof with { HighestCheckpoint = id };
+        }
+        else if (type == RaftLogType.ProposedCheckpoint || id == proof.HighestCheckpoint)
+            frontierProvenRows.TryRemove(partitionId, out _);
+    }
 
     // ── Persisted acknowledged presence ──────────────────────────────────────────────────────────
     //
@@ -3955,6 +4224,11 @@ public class RocksDbWAL : IWAL, IDisposable
     /// Proposed/Committed (or staged as Proposed in this batch); a divergent term or an absent row
     /// (a backfill first-write) refuses the absorb and the full row is written, as before.</para>
     ///
+    /// <para><paramref name="stagedRows"/> holds the rows staged earlier in the same batch, with their
+    /// types. <paramref name="passedCheckpoint"/> rises to each checkpoint row above the last checkpoint
+    /// that the walk reads on its way, for the proof that a later checkpoint uses
+    /// (<see cref="ProvenRows"/>).</para>
+    ///
     /// <para><paramref name="prefetched"/> only changes how the point probes read, never what they
     /// decide: see <see cref="PrefetchMarkerHeaders"/>.</para>
     /// </summary>
@@ -3963,8 +4237,8 @@ public class RocksDbWAL : IWAL, IDisposable
         ColumnFamilyHandle cf,
         long pendingFrontier,
         RaftLog log,
-        HashSet<long>? stagedProposed,
-        HashSet<long>? stagedResolved,
+        Dictionary<long, RaftLogType>? stagedRows,
+        ref long passedCheckpoint,
         MarkerHeaderPrefetch? prefetched = null)
     {
         OnCommitFrontierAdvanceForTesting?.Invoke(partitionId, log.Id);
@@ -4012,14 +4286,14 @@ public class RocksDbWAL : IWAL, IDisposable
                     long next = advanced + 1;
 
                     // Rows staged in the current WriteBatch are invisible to the engine.
-                    if (stagedResolved is not null && stagedResolved.Contains(next))
+                    if (stagedRows is not null && stagedRows.TryGetValue(next, out RaftLogType stagedType))
                     {
+                        if (CheckpointPrefixScan.IsUnresolved(stagedType))
+                            return (advanced, false);
+
                         advanced = next;
                         continue;
                     }
-
-                    if (stagedProposed is not null && stagedProposed.Contains(next))
-                        return (advanced, false);
 
                     if (next <= certifiedFloor)
                     {
@@ -4066,6 +4340,9 @@ public class RocksDbWAL : IWAL, IDisposable
                     if (!found || !IsResolvedRowType(rowType))
                         return (advanced, false);
 
+                    if (rowType == (int)RaftLogType.CommittedCheckpoint)
+                        passedCheckpoint = Math.Max(passedCheckpoint, next);
+
                     advanced = next;
                 }
             }
@@ -4078,7 +4355,8 @@ public class RocksDbWAL : IWAL, IDisposable
                 return (advanced, false);
         }
 
-        if (stagedProposed is not null && stagedProposed.Contains(target))
+        if (stagedRows is not null && stagedRows.TryGetValue(target, out RaftLogType targetStaged)
+            && CheckpointPrefixScan.IsUnresolved(targetStaged))
             return (target, true);
 
         (bool targetFound, long term, int targetType) = ProbeRowHeader(partitionId, cf, target, prefetched);
@@ -4428,6 +4706,7 @@ public class RocksDbWAL : IWAL, IDisposable
                         metadataColumnFamily, writeOptions);
 
         commitFrontierCache[partitionId] = Math.Max(value, 0);
+        ForgetProvenRows(partitionId);
     }
 
     /// <summary>
@@ -4552,6 +4831,7 @@ public class RocksDbWAL : IWAL, IDisposable
                 writeBatch.Delete(AckedPresenceKey(partitionId), cf: metadataColumnFamily);
                 writeBatch.Delete(Encoding.UTF8.GetBytes(ReconciledKey(partitionId)), cf: metadataColumnFamily);
                 writeBatch.Delete(Encoding.UTF8.GetBytes(IWAL.HlcFloorKey(partitionId)), cf: metadataColumnFamily);
+                ForgetProvenRows(partitionId);
                 WriteAttested(writeBatch, writeOptions);
 
                 compactionFloorCache.TryRemove(partitionId, out _);
@@ -4644,23 +4924,25 @@ public class RocksDbWAL : IWAL, IDisposable
             if (clampAck)
                 PutAckedPresenceToBatch(writeBatch, partitionId, clampedAck);
 
-            if (staged > 0)
+            // If the truncation removes the recorded checkpoint (it sits above afterLogId), recompute
+            // the surviving checkpoint id (highest CommittedCheckpoint ≤ afterLogId, or -1) and adjust
+            // the persisted value in the SAME batch. There is no scan fallback, so this must be exact.
+            // Committed checkpoints are effectively never truncated, so this reverse scan almost never
+            // runs and never touches the restore hot path.
+            bool lowerCheckpoint = staged > 0 && GetLastCheckpointFromMeta(partitionId) > afterLogId;
+            if (lowerCheckpoint)
             {
-                // If the truncation removes the recorded checkpoint (it sits above afterLogId), recompute
-                // the surviving checkpoint id (highest CommittedCheckpoint ≤ afterLogId, or -1) and adjust
-                // the persisted value in the SAME batch. There is no scan fallback, so this must be exact.
-                // Committed checkpoints are effectively never truncated, so this reverse scan almost never
-                // runs and never touches the restore hot path.
-                long recorded = GetLastCheckpointFromMeta(partitionId);
-                if (recorded > afterLogId)
-                {
-                    long surviving = ScanHighestCheckpointAtMost(partitionId, columnFamilyHandle, afterLogId);
-                    if (surviving < 0)
-                        DeleteLastCheckpointFromBatch(writeBatch, partitionId);
-                    else
-                        PutLastCheckpointToBatch(writeBatch, partitionId, surviving);
-                }
+                long surviving = ScanHighestCheckpointAtMost(partitionId, columnFamilyHandle, afterLogId);
+                if (surviving < 0)
+                    DeleteLastCheckpointFromBatch(writeBatch, partitionId);
+                else
+                    PutLastCheckpointToBatch(writeBatch, partitionId, surviving);
             }
+
+            // The frontier may have passed absent ids that only the old checkpoint or the old floor
+            // answered for, and the highest checkpoint row of the proof can stand above the cut.
+            if (lowerCheckpoint || clampFloor || clampFrontier)
+                ForgetProvenRows(partitionId);
 
             if (staged > 0 || clampFrontier || clampFloor || clampAck)
                 WriteAttested(writeBatch, writeOptions);
@@ -4810,7 +5092,7 @@ public class RocksDbWAL : IWAL, IDisposable
 
                 // No last-checkpoint adjustment: this only removes unresolved (Proposed / ProposedCheckpoint)
                 // entries, and a CommittedCheckpoint is resolved — so the recorded checkpoint is never among
-                // the deleted keys.
+                // the deleted keys. They all stand above the frontier, so what it proves holds too.
                 return RaftOperationStatus.Success;
             }
             finally
@@ -4981,6 +5263,12 @@ public class RocksDbWAL : IWAL, IDisposable
             bool setAck = newAck != currentAck;
             if (setAck)
                 PutAckedPresenceToBatch(writeBatch, partitionId, newAck);
+
+            // A boundary that truncates can remove the highest checkpoint row of the proof, and a lower
+            // floor uncovers compacted ids. The unresolved rows deleted below the boundary stand above the
+            // frontier, which proves nothing about them.
+            if (suffixTruncated || clampFloor)
+                ForgetProvenRows(partitionId);
 
             OnAfterBoundaryScanForTesting?.Invoke();
 

@@ -306,6 +306,11 @@ same in both modes, and `RaftWriteAhead.CompleteRestoreAsync` reconstructs the f
   `ProposedCheckpoint` row below it. A checkpoint above a lost marker is stored, but it certifies nothing
   until a later checkpoint finds the marker in place. With a manual proposal always in flight, the last
   checkpoint follows one checkpoint behind.
+- **The check does not read the whole interval.** `RocksDbWAL` runs it under the exclusive side of its
+  write guard, where the appends of every partition on the engine wait. The persisted commit frontier
+  passes only rows that are present and resolved, so it already proves the rows that it passed since the
+  engine was opened. The check reads only the other rows, usually the few above the frontier. After a
+  restart, a truncation or a failed write, the next checkpoint of the partition reads its interval once.
 - **A restore repairs a last checkpoint that covers an unresolved row.** Earlier releases could record one.
   `IWAL.RepairLastCheckpoint` lowers it before the replay, and logs a warning. The leader then sends the
   uncommitted range again. Rows through the application's durable floor are exempt.

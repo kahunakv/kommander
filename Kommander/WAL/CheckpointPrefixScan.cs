@@ -23,7 +23,8 @@ namespace Kommander.WAL;
 /// certified by the time a later one lands, so the last checkpoint follows one checkpoint behind.</para>
 ///
 /// <para>Feed the rows in ascending id order from the id after the current last checkpoint, until
-/// <see cref="Visit"/> answers false or the rows end.</para>
+/// <see cref="Visit"/> answers false or the rows end. A store that already knows that a run of rows is
+/// present and resolved passes the run with <see cref="PassProvenRows"/> instead of a read.</para>
 /// </summary>
 internal struct CheckpointPrefixScan
 {
@@ -72,6 +73,23 @@ internal struct CheckpointPrefixScan
 
         NextId++;
         return true;
+    }
+
+    /// <summary>
+    /// Passes every id from <see cref="NextId"/> through <paramref name="lastId"/>, which the caller
+    /// proved present and resolved, as <see cref="Visit"/> would pass them one by one.
+    /// <paramref name="highestCheckpoint"/> is the highest checkpoint row among them, or any value below
+    /// <see cref="NextId"/> when there is none. It must not be above <paramref name="lastId"/>.
+    /// </summary>
+    public void PassProvenRows(long lastId, long highestCheckpoint)
+    {
+        if (lastId < NextId)
+            return;
+
+        if (highestCheckpoint >= NextId)
+            HighestCertified = highestCheckpoint;
+
+        NextId = lastId + 1;
     }
 
     /// <summary>What stopped the walk, for the log line of a withheld advance.</summary>
