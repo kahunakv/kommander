@@ -1001,6 +1001,13 @@ public sealed class RaftManager : IRaft, IPartitionProvider, Scheduling.IRaftTim
         }
 
         //raftBatcher = new(this);
+
+        // Must stay the last statement. From here on a metrics read on any thread can reach the monitor,
+        // and the monitor reads the membership through systemCoordinator. The registration was in the
+        // constructor of the monitor before, which runs earlier than the assignment of that field, and a
+        // metrics read in the interval failed with a NullReferenceException. A constructor that throws
+        // above also leaves no monitor behind for the gauges.
+        KommanderMetrics.RegisterClockMonitor(clockMonitor);
     }
 
     private Task<bool> SystemLeaderChanged(int partitionId, string node)

@@ -1177,6 +1177,9 @@ public static class KommanderMetrics
     /// <summary>
     /// Registers a node's clock monitor so its measurements feed the <c>raft.clock.*</c> gauges. Weak
     /// references let the monitor of a disposed manager be collected without unregistration.
+    /// <para>Called by the <see cref="RaftManager"/> constructor as its last step, not by the monitor. A
+    /// metrics read can arrive on another thread directly after this call, and the monitor reads the
+    /// membership through its manager. A manager that is not complete has no membership to give.</para>
     /// </summary>
     internal static void RegisterClockMonitor(Kommander.Time.ClockOffsetMonitor monitor)
     {

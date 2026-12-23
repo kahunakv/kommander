@@ -1,7 +1,15 @@
+using System.Diagnostics.Metrics;
+using Kommander.Communication;
+using Kommander.Communication.Memory;
+using Kommander.Communication.Rest;
 using Kommander.Data;
+using Kommander.Diagnostics;
+using Kommander.Discovery;
 using Kommander.System;
 using Kommander.Time;
+using Kommander.WAL;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Kommander.Tests;
 
@@ -466,6 +474,89 @@ public sealed class TestClockOffsetMonitor
     }
 
     // ── Fixture ──────────────────────────────────────────────────────────────────────────
+
+    // ── The gauges ───────────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// The monitor asks its owner for the membership, and the owner creates the monitor before it
+    /// creates the coordinator that holds the membership. A metrics read in that interval must not find
+    /// the monitor. It did when the constructor of the monitor registered it, and the read failed with a
+    /// <see cref="NullReferenceException"/>.
+    /// </summary>
+    [Fact]
+    public void MetricsRead_BeforeTheOwnerIsBuilt_DoesNotReachTheMonitor()
+    {
+        // What the owner holds while its constructor runs: the field is there, the coordinator is not.
+        RaftSystemCoordinator? coordinator = null;
+
+        ClockOffsetMonitor monitor = new(
+            new RaftConfiguration(),
+            new HybridLogicalClock(),
+            "half-built:1",
+            () => coordinator!.GetMembership(),
+            static _ => { },
+            NullLogger<IRaft>.Instance);
+
+        Assert.Empty(ReadClockGauges("half-built:1"));
+
+        GC.KeepAlive(monitor);
+    }
+
+    /// <summary>
+    /// The other side: the monitor of a complete manager does feed the gauges. A manager whose
+    /// constructor failed does not, although it created its monitor before the failure. That case also
+    /// shows that the registration is the last step, after everything that can throw.
+    /// </summary>
+    [Fact]
+    public void MetricsRead_FindsTheMonitorOfACompleteManager_AndNotOfAFailedOne()
+    {
+        using RaftManager complete = BuildManager("clock-complete", new InMemoryCommunication(), "https://");
+        Assert.Contains("raft.clock.hlc_lead_ms", ReadClockGauges(complete.LocalEndpoint));
+
+        // The check of the transport security is the last one in the constructor.
+        RaftException error = Assert.Throws<RaftException>(
+            () => BuildManager("clock-failed", new RestCommunication(), "http://"));
+        Assert.Contains("RequireTls", error.Message);
+        Assert.Empty(ReadClockGauges("clock-failed:1"));
+    }
+
+    private static RaftManager BuildManager(string host, ICommunication communication, string httpScheme) =>
+        new(
+            new RaftConfiguration { Host = host, Port = 1, HttpScheme = httpScheme, EnableInternalSchedulingThreads = false },
+            new StaticDiscovery([]),
+            new InMemoryWAL(NullLogger<IRaft>.Instance),
+            communication,
+            new HybridLogicalClock(),
+            NullLogger<IRaft>.Instance);
+
+    /// <summary>Reads every <c>raft.clock.*</c> gauge as an exporter does. Returns the ones that report the node.</summary>
+    private static List<string> ReadClockGauges(string node)
+    {
+        List<string> reported = [];
+
+        using MeterListener listener = new();
+        listener.InstrumentPublished = (instrument, self) =>
+        {
+            if (instrument.Meter.Name == KommanderMetrics.MeterName && instrument.IsObservable
+                && instrument.Name.StartsWith("raft.clock.", StringComparison.Ordinal))
+                self.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((instrument, _, tags, _) => Note(instrument, tags));
+        listener.SetMeasurementEventCallback<int>((instrument, _, tags, _) => Note(instrument, tags));
+        listener.Start();
+        listener.RecordObservableInstruments();
+
+        return reported;
+
+        void Note(Instrument instrument, ReadOnlySpan<KeyValuePair<string, object?>> tags)
+        {
+            foreach (KeyValuePair<string, object?> tag in tags)
+            {
+                if (tag.Key == "node" && (string?)tag.Value == node)
+                    reported.Add(instrument.Name);
+            }
+        }
+    }
 
     private sealed class Fixture
     {

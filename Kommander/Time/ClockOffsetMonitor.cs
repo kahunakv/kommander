@@ -102,6 +102,12 @@ internal sealed class ClockOffsetMonitor
     private volatile bool limitSuspended;
     private bool leadWarned;
 
+    /// <summary>
+    /// Stores its collaborators and does nothing else. In particular it does not register the monitor for
+    /// the <c>raft.clock.*</c> gauges: <paramref name="getMembership"/> reads the owner, and the owner
+    /// creates the monitor before the owner is complete. The owner registers it
+    /// (<see cref="KommanderMetrics.RegisterClockMonitor"/>) as the last step of its own construction.
+    /// </summary>
     public ClockOffsetMonitor(
         RaftConfiguration configuration,
         HybridLogicalClock clock,
@@ -116,8 +122,6 @@ internal sealed class ClockOffsetMonitor
         this.getMembership = getMembership;
         this.outOfLineChanged = outOfLineChanged;
         this.logger = logger;
-
-        KommanderMetrics.RegisterClockMonitor(this);
     }
 
     /// <summary>The node that this monitor belongs to; the <c>node</c> tag of its gauges.</summary>
