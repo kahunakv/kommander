@@ -24,9 +24,19 @@ namespace Kommander.Tests.WAL;
 /// not flush memtables on close, so the rows stay in the live log and a truncation removes them
 /// exactly as it would after a kill. Each damage test asserts that rows really went missing, so it
 /// cannot pass vacuously.</para>
+///
+/// <para>Every scenario runs in both recovery modes of <see cref="RocksDbWAL"/>: here with the strict
+/// mode, and in <see cref="TestRocksDbSyncLedgerWithLogReuse"/> with the reuse of log files, where the
+/// ledger is the only guard over the live log. <see cref="TestRocksDbLogReuse"/> holds the scenarios
+/// that need a log file with old records in it.</para>
 /// </summary>
-public sealed class TestRocksDbSyncLedger
+public class TestRocksDbSyncLedger
 {
+    /// <summary>The number of log files that the engine keeps for reuse; 0 selects the strict recovery mode.</summary>
+    protected virtual int RecycledLogFiles => 0;
+
+    private RocksDbWalTuning Tuning => RocksDbWalTuning.Default with { RecycledLogFiles = RecycledLogFiles };
+
     private const int Partition = 1;
 
     private const int Total = 40;
@@ -46,7 +56,7 @@ public sealed class TestRocksDbSyncLedger
             TruncateNewestLog(path, length => length / 2);
 
             long surviving;
-            using (RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true))
+            using (RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning))
             {
                 IWAL asInterface = reopened;
 
@@ -78,7 +88,7 @@ public sealed class TestRocksDbSyncLedger
 
             // The verdict and the reconciliation are persisted: a restart before the other partition
             // reconciled quarantines it again, and only it.
-            using (RocksDbWAL again = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true))
+            using (RocksDbWAL again = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning))
             {
                 IWAL asInterface = again;
                 Assert.Equal(1, again.LostSyncedWritesVerdict);
@@ -91,7 +101,7 @@ public sealed class TestRocksDbSyncLedger
             // Damage again after a full reconciliation: a new verdict, and the old reconciliations do
             // not cover it.
             TruncateNewestLog(path, length => length / 2);
-            using (RocksDbWAL damagedAgain = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true))
+            using (RocksDbWAL damagedAgain = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning))
             {
                 IWAL asInterface = damagedAgain;
                 Assert.Equal(2, damagedAgain.LostSyncedWritesVerdict);
@@ -115,7 +125,7 @@ public sealed class TestRocksDbSyncLedger
             WriteSyncedRows(path);
             TruncateNewestLog(path, length => length - 16);
 
-            using RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true);
+            using RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning);
 
             Assert.Equal(Total - 1, reopened.GetMaxLog(Partition));
             Assert.Contains("lost synced writes", ((IWAL)reopened).GetLostSyncedWritesReason(Partition));
@@ -141,7 +151,7 @@ public sealed class TestRocksDbSyncLedger
             WriteSyncedRows(path, flushMetadataAfter: 20);
             TruncateNewestLog(path, length => length / 2);
 
-            using RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true);
+            using RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning);
 
             long surviving = reopened.GetMaxLog(Partition);
             Assert.InRange(surviving, 20, Total - 1);
@@ -163,7 +173,7 @@ public sealed class TestRocksDbSyncLedger
         string path = CreateTempPath();
         try
         {
-            using (RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true))
+            using (RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning))
             {
                 WriteSyncedRows(wal, 1, 20);
                 wal.FlushMemTablesForTesting(wait: true);
@@ -172,7 +182,7 @@ public sealed class TestRocksDbSyncLedger
 
             File.Delete(NewestLog(path).FullName);
 
-            using RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true);
+            using RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning);
 
             Assert.Equal(20, reopened.GetMaxLog(Partition));
             Assert.Contains("lost synced writes", ((IWAL)reopened).GetLostSyncedWritesReason(Partition));
@@ -198,7 +208,7 @@ public sealed class TestRocksDbSyncLedger
             WriteSyncedRows(path);
             File.Delete(NewestLog(path).FullName);
 
-            using RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true);
+            using RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning);
 
             Assert.Equal(0, reopened.GetMaxLog(Partition));
             string reason = Assert.IsType<string>(((IWAL)reopened).GetLostSyncedWritesReason(Partition));
@@ -225,7 +235,7 @@ public sealed class TestRocksDbSyncLedger
         string path = CreateTempPath();
         try
         {
-            using (RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true))
+            using (RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning))
             {
                 WriteSyncedRows(wal, 1, 10);
                 Assert.True(((IWAL)wal).PersistHardState(Partition, currentTerm: 7, votedFor: "node-b"));
@@ -233,7 +243,7 @@ public sealed class TestRocksDbSyncLedger
 
             TruncateNewestLog(path, length => length - 16);
 
-            using (RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true))
+            using (RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning))
             {
                 IWAL asInterface = reopened;
 
@@ -247,7 +257,7 @@ public sealed class TestRocksDbSyncLedger
                 Assert.True(asInterface.PersistHardState(Partition, currentTerm: 8, votedFor: null));
             }
 
-            using RocksDbWAL again = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true);
+            using RocksDbWAL again = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning);
             Assert.True(((IWAL)again).TryGetHardState(Partition, out long laterTerm, out string? laterVote));
             Assert.Equal(8, laterTerm);
             Assert.Null(laterVote);
@@ -270,7 +280,7 @@ public sealed class TestRocksDbSyncLedger
         string path = CreateTempPath();
         try
         {
-            using (RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true))
+            using (RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning))
             {
                 WriteSyncedRows(wal, 1, 10);
                 Assert.Equal(RaftOperationStatus.Success, wal.Write([(Partition, Rows(11, 11))], sync: false));
@@ -278,7 +288,7 @@ public sealed class TestRocksDbSyncLedger
 
             TruncateNewestLog(path, length => length - 4);
 
-            using RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true);
+            using RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning);
 
             Assert.Null(reopened.FailStopReason);
             Assert.Null(((IWAL)reopened).GetLostSyncedWritesReason(Partition));
@@ -302,7 +312,7 @@ public sealed class TestRocksDbSyncLedger
         {
             WriteSyncedRows(path);
 
-            using RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true);
+            using RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning);
 
             Assert.Null(reopened.FailStopReason);
             Assert.Null(((IWAL)reopened).GetLostSyncedWritesReason(Partition));
@@ -329,7 +339,7 @@ public sealed class TestRocksDbSyncLedger
         string path = CreateTempPath();
         try
         {
-            using RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true);
+            using RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning);
             IWAL asInterface = wal;
 
             void AssertAttested() => Assert.Equal(wal.EngineLatestSequence, wal.SyncLedgerAttestedSequence);
@@ -370,7 +380,7 @@ public sealed class TestRocksDbSyncLedger
         string path = CreateTempPath();
         try
         {
-            using RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true);
+            using RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning);
 
             await Parallel.ForAsync(0, 200, async (i, _) =>
             {
@@ -399,12 +409,12 @@ public sealed class TestRocksDbSyncLedger
         try
         {
             WriteSyncedRows(a);
-            using (RocksDbWAL small = new(b, "wal", NullLogger<IRaft>.Instance, syncWrites: true))
+            using (RocksDbWAL small = new(b, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning))
                 WriteSyncedRows(small, 1, 5);
 
             File.Copy(Path.Combine(a, "wal", RocksDbSyncLedger.FileName), Path.Combine(b, "wal", RocksDbSyncLedger.FileName), overwrite: true);
 
-            using (RocksDbWAL reopened = new(b, "wal", NullLogger<IRaft>.Instance, syncWrites: true))
+            using (RocksDbWAL reopened = new(b, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning))
             {
                 Assert.Null(reopened.FailStopReason);
                 Assert.Null(((IWAL)reopened).GetLostSyncedWritesReason(Partition));
@@ -413,7 +423,7 @@ public sealed class TestRocksDbSyncLedger
             }
 
             // The reset outranks the foreign record: the next open adopts it instead of the copy.
-            using (RocksDbWAL again = new(b, "wal", NullLogger<IRaft>.Instance, syncWrites: true))
+            using (RocksDbWAL again = new(b, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning))
                 Assert.Null(((IWAL)again).GetLostSyncedWritesReason(Partition));
         }
         finally
@@ -435,7 +445,7 @@ public sealed class TestRocksDbSyncLedger
             WriteSyncedRows(path);
             FlipLedgerByte(path, offset: slot * 512 + 20);
 
-            using RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true);
+            using RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning);
 
             Assert.Null(((IWAL)reopened).GetLostSyncedWritesReason(Partition));
             Assert.Equal(Total, reopened.GetMaxLog(Partition));
@@ -461,7 +471,7 @@ public sealed class TestRocksDbSyncLedger
             FlipLedgerByte(path, offset: 20);
             FlipLedgerByte(path, offset: 512 + 20);
 
-            using RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true);
+            using RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning);
 
             Assert.Null(((IWAL)reopened).GetLostSyncedWritesReason(Partition));
             Assert.Equal(reopened.EngineLatestSequence, reopened.SyncLedgerAttestedSequence);
@@ -482,7 +492,7 @@ public sealed class TestRocksDbSyncLedger
         string path = CreateTempPath();
         try
         {
-            using (RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true))
+            using (RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning))
             {
                 WriteSyncedRows(wal, 1, 10);
                 Assert.True(wal.SetMetaData("raft_engine_identity", "not-a-guid")); // what a pre-ledger directory has: nothing usable
@@ -490,7 +500,7 @@ public sealed class TestRocksDbSyncLedger
 
             File.Delete(Path.Combine(path, "wal", RocksDbSyncLedger.FileName));
 
-            using (RocksDbWAL upgraded = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true))
+            using (RocksDbWAL upgraded = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning))
             {
                 Assert.Null(((IWAL)upgraded).GetLostSyncedWritesReason(Partition));
                 Assert.True(Guid.TryParseExact(upgraded.GetMetaData("raft_engine_identity"), "N", out _));
@@ -501,7 +511,7 @@ public sealed class TestRocksDbSyncLedger
 
             // From this open on the directory is protected.
             TruncateNewestLog(path, length => length / 2);
-            using RocksDbWAL damaged = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true);
+            using RocksDbWAL damaged = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning);
             Assert.Contains("lost synced writes", ((IWAL)damaged).GetLostSyncedWritesReason(Partition));
         }
         finally
@@ -520,7 +530,7 @@ public sealed class TestRocksDbSyncLedger
         string path = CreateTempPath();
         try
         {
-            using (RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: false))
+            using (RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: false, tuning: Tuning))
             {
                 WriteSyncedRows(wal, 1, Total);
                 Assert.True(wal.SyncLedgerAttestedSequence < wal.EngineLatestSequence);
@@ -528,7 +538,7 @@ public sealed class TestRocksDbSyncLedger
 
             TruncateNewestLog(path, length => length / 2);
 
-            using RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: false);
+            using RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: false, tuning: Tuning);
             Assert.Null(((IWAL)reopened).GetLostSyncedWritesReason(Partition));
             Assert.True(reopened.GetMaxLog(Partition) < Total);
         }
@@ -549,7 +559,7 @@ public sealed class TestRocksDbSyncLedger
         try
         {
             string ledgerPath;
-            using (RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true))
+            using (RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning))
             {
                 Assert.True(((IWAL)wal).PersistHardState(Partition, 3, "node-a"));
                 Assert.True(((IWAL)wal).PersistHardState(Partition, 4, "node-b"));
@@ -563,7 +573,7 @@ public sealed class TestRocksDbSyncLedger
                 stream.Write(new byte[] { 0x48, 0x44, 0x53, 0x54, 1, 0, 0, 0, 99 }); // a record header with no body
             }
 
-            using (RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true))
+            using (RocksDbWAL reopened = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning))
             {
                 Assert.Equal(whole, new FileInfo(ledgerPath).Length);
                 Assert.True(((IWAL)reopened).TryGetHardState(Partition, out long term, out string? votedFor));
@@ -572,7 +582,7 @@ public sealed class TestRocksDbSyncLedger
                 Assert.True(((IWAL)reopened).PersistHardState(Partition, 5, null));
             }
 
-            using RocksDbWAL again = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true);
+            using RocksDbWAL again = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning);
             Assert.True(((IWAL)again).TryGetHardState(Partition, out long laterTerm, out _));
             Assert.Equal(5, laterTerm);
         }
@@ -585,9 +595,9 @@ public sealed class TestRocksDbSyncLedger
     // ── Scaffolding ────────────────────────────────────────────────────────────────────────
 
     /// <summary>Writes the 40 synced rows in one engine life and returns the sequence the ledger attested at its end.</summary>
-    private static long WriteSyncedRows(string path, int flushMetadataAfter = 0)
+    private long WriteSyncedRows(string path, int flushMetadataAfter = 0)
     {
-        using RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true);
+        using RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: Tuning);
         WriteSyncedRows(wal, 1, Total, flushMetadataAfter);
         return wal.SyncLedgerAttestedSequence;
     }
@@ -646,5 +656,32 @@ public sealed class TestRocksDbSyncLedger
     {
         try { if (Directory.Exists(path)) Directory.Delete(path, recursive: true); }
         catch { /* best-effort */ }
+    }
+}
+
+/// <summary>
+/// The scenarios of <see cref="TestRocksDbSyncLedger"/> with the reuse of log files on, so with
+/// point-in-time recovery. The answers must be the same as in the strict mode.
+/// </summary>
+public sealed class TestRocksDbSyncLedgerWithLogReuse : TestRocksDbSyncLedger
+{
+    protected override int RecycledLogFiles => 4;
+
+    [Fact]
+    public void TheEngineReusesLogFiles_SoTheScenariosRunInTheOtherRecoveryMode()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"kommander-sync-ledger-{Guid.NewGuid():N}");
+        try
+        {
+            using RocksDbWAL wal = new(path, "wal", NullLogger<IRaft>.Instance, syncWrites: true,
+                tuning: RocksDbWalTuning.Default with { RecycledLogFiles = RecycledLogFiles });
+
+            Assert.True(wal.ReusesLogFiles);
+        }
+        finally
+        {
+            try { if (Directory.Exists(path)) Directory.Delete(path, recursive: true); }
+            catch { /* best-effort */ }
+        }
     }
 }

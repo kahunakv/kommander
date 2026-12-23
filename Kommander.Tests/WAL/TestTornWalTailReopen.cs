@@ -21,8 +21,10 @@ namespace Kommander.Tests.WAL;
 /// Cutting a record that <em>was</em> synced is a different event — a file truncated after its fsync —
 /// which the ledger reports as lost synced writes; <see cref="TestRocksDbSyncLedger"/> covers it.</para>
 ///
-/// <para>The second test is the counterweight: damage in the middle of the log must still be refused.
-/// Tolerating a torn tail must not become tolerating bit-rot.</para>
+/// <para>The other tests are the counterweight: tolerating a torn tail must not become tolerating
+/// bit-rot. With the reuse of log files off, damage in the middle of the log is refused. With the reuse
+/// on, the engine opens on the records before the damage, and the sync ledger reports the loss, so the
+/// Raft layer quarantines every partition (<see cref="RocksDbWalTuning.RecycledLogFiles"/>).</para>
 /// </summary>
 public sealed class TestTornWalTailReopen
 {
@@ -86,20 +88,65 @@ public sealed class TestTornWalTailReopen
     }
 
     /// <summary>
-    /// Damage in the middle of the log is still fatal. A short record can only ever be the last one, so
-    /// tolerating it costs nothing; a checksum mismatch with valid records after it is real corruption,
-    /// and opening on it would replay a log with a hole in it.
+    /// Without the reuse of log files, damage in the middle of the log is fatal. A short record can only
+    /// ever be the last one, so tolerating it costs nothing; a checksum mismatch with valid records after
+    /// it is real corruption, and opening on it would replay a log with a hole in it.
     /// </summary>
     [Fact]
-    public void CorruptionInTheMiddleOfTheLog_StillRefusesToOpen()
+    public void CorruptionInTheMiddleOfTheLog_WithoutLogReuse_StillRefusesToOpen()
     {
-        string live = CreateTempWalPath();
         string corrupted = CreateTempWalPath();
 
         try
         {
-            RocksDbWAL wal = new(live, "wal", NullLogger<IRaft>.Instance, syncWrites: true);
-            try
+            RocksDbWalTuning withoutReuse = RocksDbWalTuning.Default with { RecycledLogFiles = 0 };
+            CreateLogWithADamagedFirstRecord(corrupted, withoutReuse);
+
+            RocksDbException error = Assert.Throws<RocksDbException>(
+                () => new RocksDbWAL(corrupted, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: withoutReuse));
+
+            Assert.Contains("orruption", error.Message);
+        }
+        finally
+        {
+            DeleteTempWalPath(corrupted);
+        }
+    }
+
+    /// <summary>
+    /// With the reuse of log files, the same damage does not refuse the open, but it is never accepted
+    /// in silence: no record after the damage is replayed, so the log has no hole, and every partition
+    /// has the lost-synced-writes verdict.
+    /// </summary>
+    [Fact]
+    public void CorruptionInTheMiddleOfTheLog_WithLogReuse_RecordsTheVerdict()
+    {
+        string corrupted = CreateTempWalPath();
+
+        try
+        {
+            CreateLogWithADamagedFirstRecord(corrupted, RocksDbWalTuning.Default);
+
+            using RocksDbWAL reopened = new(corrupted, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: RocksDbWalTuning.Default);
+
+            Assert.True(reopened.ReusesLogFiles);
+            Assert.Empty(reopened.ReadLogs(Partition));
+            Assert.Contains("lost synced writes", ((IWAL)reopened).GetLostSyncedWritesReason(Partition));
+        }
+        finally
+        {
+            DeleteTempWalPath(corrupted);
+        }
+    }
+
+    /// <summary>Copies a live engine with two synced writes and damages the first record of the copy's log.</summary>
+    private static void CreateLogWithADamagedFirstRecord(string corrupted, RocksDbWalTuning tuning)
+    {
+        string live = CreateTempWalPath();
+
+        try
+        {
+            using (RocksDbWAL wal = new(live, "wal", NullLogger<IRaft>.Instance, syncWrites: true, tuning: tuning))
             {
                 Assert.Equal(
                     RaftOperationStatus.Success,
@@ -111,24 +158,15 @@ public sealed class TestTornWalTailReopen
 
                 CopyDirectory(Path.Combine(live, "wal"), Path.Combine(corrupted, "wal"));
             }
-            finally
-            {
-                wal.Dispose();
-            }
 
-            // Offset 8 is inside the body of the first record, so its header stays intact and its
-            // checksum fails while whole records still follow it.
-            FlipByteInNewestLogFile(Path.Combine(corrupted, "wal"), offset: 8);
-
-            RocksDbException error = Assert.Throws<RocksDbException>(
-                () => new RocksDbWAL(corrupted, "wal", NullLogger<IRaft>.Instance, syncWrites: true));
-
-            Assert.Contains("orruption", error.Message);
+            // Offset 20 is inside the body of the first record in both record formats (the header is 7
+            // bytes, or 11 with the reuse of log files). So its header stays intact and its checksum
+            // fails, while whole records still follow it.
+            FlipByteInNewestLogFile(Path.Combine(corrupted, "wal"), offset: 20);
         }
         finally
         {
             DeleteTempWalPath(live);
-            DeleteTempWalPath(corrupted);
         }
     }
 

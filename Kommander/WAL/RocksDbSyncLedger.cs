@@ -23,7 +23,8 @@ namespace Kommander.WAL;
 /// after the engine's synchronous write of that batch returned. RocksDB assigns sequence numbers in
 /// log order and its fsync covers every record appended before it, so everything at or below the
 /// attested sequence is on disk. At open, <see cref="RocksDbWAL"/> compares the attested sequence with
-/// the sequence the engine replayed: a replay that stops short lost synced writes, and the open records
+/// the sequence through which the engine replayed an unbroken log (<see cref="RocksDbReplayWitness"/>):
+/// a replay that stops short, or that skips a region, lost synced writes, and the open records
 /// a persisted verdict (<see cref="IWAL.GetLostSyncedWritesReason"/>). The verdict quarantines every
 /// partition on the engine, so none of them votes or leads from a log it cannot vouch for until a
 /// leader reconciles it. The engine does not fail-stop: it keeps accepting writes, because replication
@@ -151,6 +152,23 @@ internal sealed class RocksDbSyncLedger : IDisposable
         }
 
         return ledger;
+    }
+
+    /// <summary>
+    /// True when the ledger file in <paramref name="directory"/> exists and has a verified record.
+    /// Read before the engine opens: a recovery mode that stops at damage, in place of a failed open,
+    /// is safe only when a ledger can report what the replay missed. Changes nothing on disk.
+    /// </summary>
+    public static bool HasRecord(string directory)
+    {
+        string filePath = Path.Combine(directory, FileName);
+        if (!File.Exists(filePath))
+            return false;
+
+        SafeFileHandle handle = File.OpenHandle(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using RocksDbSyncLedger ledger = new(handle, filePath);
+
+        return ledger.ReadNewest().Status == ReadStatus.Valid;
     }
 
     /// <summary>

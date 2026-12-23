@@ -116,6 +116,35 @@ public sealed record RocksDbWalTuning
     /// </summary>
     public int MaxTotalWalSizeFlushUnits { get; init; } = 2;
 
+    /// <summary>
+    /// Number of obsolete write-ahead <c>.log</c> files that the engine keeps and writes over again,
+    /// in place of a delete and a new file. Applied as RocksDB's <c>recycle_log_file_num</c>.
+    /// 0 turns the reuse off.
+    ///
+    /// <para><b>What it buys.</b> An append to a new file makes the file longer, so each
+    /// <c>fdatasync</c> also commits file system metadata. An append that writes over an old file
+    /// changes no metadata. On one NVMe drive with ext4, the mean of a synced 5,400-byte log write fell
+    /// from 1.2 to 1.4 ms to 0.46 ms. The first logs of each process are always new files: the reuse
+    /// starts when the engine releases its first log, after about three memtables of rows.</para>
+    ///
+    /// <para><b>What it changes at recovery.</b> A reused file has old records after its last new one.
+    /// The recovery mode that fails the open on a damaged record cannot tell old records from damage,
+    /// so RocksDB forbids the reuse with it. With the reuse on, <see cref="RocksDbWAL"/> opens with
+    /// point-in-time recovery: the replay stops at the first record that it cannot read. Damage in the
+    /// live log then does not fail the open. The sync ledger reports it instead, and every partition on
+    /// the engine stays quarantined until a leader repairs it (see <see cref="RocksDbSyncLedger"/> and
+    /// <see cref="RocksDbReplayWitness"/>). A short or missing closed log fails the open as before.</para>
+    ///
+    /// <para><b>When it applies.</b> Only with <c>syncWrites</c> on. Without synced writes there is no
+    /// metadata commit to save, and the ledger attests nothing, so damage would go unreported. It also
+    /// does not apply to an open that finds logs but no readable sync ledger; that open uses the strict
+    /// mode, and the reuse starts at the next one.</para>
+    ///
+    /// <para><b>Cost.</b> Disk space for this many logs. A log is about as large as one shard memtable
+    /// (<see cref="ShardWriteBufferSizeBytes"/>), so 4 files hold about 256 MB at the defaults.</para>
+    /// </summary>
+    public int RecycledLogFiles { get; init; } = 4;
+
     // ── Layout knobs (driven by write-amplification probes) ──────────────────────────────────────
     //
     // Superseded by the floor layout — files leave L0 by trivial move and are dropped whole, so no

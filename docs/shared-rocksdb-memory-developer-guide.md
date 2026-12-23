@@ -249,7 +249,7 @@ public RocksDbWAL(
 |---|---|
 | `sharedResources = null` (default) | No block cache and no WBM. |
 | `sharedResources != null` | Block cache applied to all 10 CFs and WBM applied to `DbOptions`, both before `RocksDb.Open`. |
-| `tuning` | Sizes the shard CFs. The constructor throws `ArgumentOutOfRangeException` unless `ShardMaxWriteBufferNumber` is greater than `ShardMinWriteBufferNumberToMerge`. |
+| `tuning` | Sizes the shard CFs and sets the number of log files kept for reuse (`RecycledLogFiles`). The constructor throws `ArgumentOutOfRangeException` unless `ShardMaxWriteBufferNumber` is greater than `ShardMinWriteBufferNumberToMerge`. |
 
 There is no `RaftConfiguration` setting for the bundle.
 

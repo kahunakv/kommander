@@ -131,6 +131,7 @@
     <Compile Remove="Communication\Rest\RestCommunicationExtensions.cs" />
     <Compile Remove="WAL\RocksDbWAL.cs" />
     <Compile Remove="WAL\RocksDbSyncLedger.cs" />
+    <Compile Remove="WAL\RocksDbReplayWitness.cs" />
     <Compile Remove="WAL\RocksDbHardStateLedger.cs" />
     <Compile Remove="WAL\RocksDbSharedResources.cs" />
     <Compile Remove="WAL\RocksDbWalTuning.cs" />

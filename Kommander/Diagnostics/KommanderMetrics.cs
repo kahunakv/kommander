@@ -930,7 +930,7 @@ public static class KommanderMetrics
             "raft.wal.alive_log_bytes",
             MeasureWalAliveLogBytes,
             unit: "By",
-            description: "Bytes of RocksDB write-ahead .log files alive in the Raft-log engine directory. Bounded by max_total_wal_size (RocksDbWalTuning.MaxTotalWalSizeFlushUnits); linear growth with ingest means a column family is pinning logs and a restart will replay all of them.");
+            description: "Bytes of RocksDB write-ahead .log files alive in the Raft-log engine directory. Bounded by max_total_wal_size (RocksDbWalTuning.MaxTotalWalSizeFlushUnits) plus the files kept for reuse (RocksDbWalTuning.RecycledLogFiles); linear growth with ingest means a column family is pinning logs and a restart will replay all of them.");
 #endif
 
         Meter.CreateObservableGauge(

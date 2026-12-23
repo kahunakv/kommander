@@ -115,6 +115,19 @@ public class RocksDbWAL : IWAL, IDisposable
     private readonly RocksDbSyncLedger syncLedger;
 
     /// <summary>
+    /// Watches every replay of the engine's log files and tells the sync-ledger check how far the
+    /// replay was unbroken. See <see cref="RocksDbReplayWitness"/>. It is part of
+    /// <see cref="dbOptions"/>, so it lives until the engine is closed for the last time.
+    /// </summary>
+    private readonly RocksDbReplayWitness replayWitness;
+
+    /// <summary>
+    /// True when this engine writes over obsolete log files in place of new ones, and therefore opened
+    /// with point-in-time recovery. See <see cref="RocksDbWalTuning.RecycledLogFiles"/>.
+    /// </summary>
+    internal bool ReusesLogFiles { get; }
+
+    /// <summary>
     /// False until the constructor has bound the ledger to the engine (adopted or initialised it).
     /// The synchronous writes the constructor itself issues (format version, identity) are covered
     /// by the binding, which attests the whole replayed sequence.
@@ -379,6 +392,9 @@ public class RocksDbWAL : IWAL, IDisposable
         if (tuning.MaxTotalWalSizeFlushUnits < 0)
             throw new ArgumentOutOfRangeException(nameof(tuning),
                 $"MaxTotalWalSizeFlushUnits ({tuning.MaxTotalWalSizeFlushUnits}) must be 0 (RocksDB default) or a positive number of flush units.");
+        if (tuning.RecycledLogFiles < 0)
+            throw new ArgumentOutOfRangeException(nameof(tuning),
+                $"RecycledLogFiles ({tuning.RecycledLogFiles}) must be 0 (no reuse of log files) or a positive number of files.");
 
         this.path = path;
         this.revision = revision;
@@ -387,6 +403,9 @@ public class RocksDbWAL : IWAL, IDisposable
         this.metadataFlushEveryBytes = Math.Max(1, tuning.ShardWriteBufferSizeBytes * tuning.ShardMinWriteBufferNumberToMerge);
         this.writeOptions = syncWrites ? SynchronousWriteOptions : NonSynchronousWriteOptions;
         this.tickSource = tickSource ?? SystemMonotonicTickSource.Instance;
+
+        string completePath = $"{path}/{revision}";
+        ReusesLogFiles = CanReuseLogFiles(completePath, tuning);
 
         DbOptions dbOptions = new DbOptions()
             .SetCreateIfMissing(true)
@@ -410,6 +429,19 @@ public class RocksDbWAL : IWAL, IDisposable
             // the operating system had not flushed, and a WAL that cannot open at all is the worse
             // outcome there too.
             //
+            // The reuse of log files needs the other mode, PointInTime. A reused file has old records
+            // after its last new one, and TolerateCorruptedTailRecords cannot tell them from damage, so
+            // RocksDB turns the reuse off under it. PointInTime stops the replay at the first record it
+            // cannot read, wherever that record is, and opens. So with reuse, a damaged record in the
+            // live log no longer fails the open: the sync ledger sees that the replay ended below the
+            // attested sequence, and quarantines every partition on the engine. If a table file already
+            // holds rows from after the damage, RocksDB refuses the open in this mode too.
+            //
+            // RocksDB has one open defect with reuse (its disabled test RecycleMultipleWalsCrash): after
+            // a crash, the replay drops a later log if the sequence numbers have a gap between two
+            // logs. Only file ingestion makes such a gap, so this WAL must never ingest a file.
+            //
+            // What follows describes TolerateCorruptedTailRecords, the mode without reuse.
             // This is not a blanket "ignore corruption". What the mode tolerates is a TRUNCATED tail:
             // a record header or body cut short by the end of the file. A checksum mismatch — a bit
             // flip, a shuffled block — anywhere in the file, the last record included, is reported as
@@ -421,7 +453,8 @@ public class RocksDbWAL : IWAL, IDisposable
             // watermark and the hard state share the log with the rows and are cut with them — so the
             // sync ledger beside the engine (RocksDbSyncLedger) attests the last synced sequence from
             // outside the log, and an open whose replay stops below it quarantines every partition on the engine.
-            .SetWalRecoveryMode(Recovery.TolerateCorruptedTailRecords);
+            .SetWalRecoveryMode(ReusesLogFiles ? Recovery.PointInTime : Recovery.TolerateCorruptedTailRecords)
+            .SetRecycleLogFileNum(ReusesLogFiles ? (ulong)tuning.RecycledLogFiles : 0);
 
         // Record the number and synced size of every closed write-ahead log in the MANIFEST and verify
         // them at open: a log file that is missing, or shorter than the size it was synced at, fails the
@@ -430,6 +463,10 @@ public class RocksDbWAL : IWAL, IDisposable
         // performance), so the active log's tail is covered by the sync ledger (RocksDbSyncLedger),
         // not by this. Enabling it on an existing directory is safe: tracking starts with the
         // next log the engine closes, and untracked logs are simply not verified.
+        //
+        // The check also holds for a reused file. The MANIFEST records the bytes that the engine wrote
+        // to this log, not the size of the file, and the check fails only a file shorter than that. A
+        // file that is longer, because it still has old records at its end, passes.
         Native.Instance.rocksdb_options_set_track_and_verify_wals_in_manifest(dbOptions.Handle, 1);
 
         // One MANIFEST record for each older log, not one for each synced write. A full memtable starts
@@ -519,8 +556,6 @@ public class RocksDbWAL : IWAL, IDisposable
         for (int i = 0; i < MaxShards; i++)
             columnFamilies.Add("shard" + i, ApplyShardCfOptions(new(), sharedBbto, tuning));
 
-        string completePath = $"{path}/{revision}";
-
         bool firstTime = !Directory.Exists(completePath);
 
         // Created here, restricted to the owning user, rather than left to RocksDb.Open: the engine
@@ -532,13 +567,20 @@ public class RocksDbWAL : IWAL, IDisposable
         this.dbOptions = dbOptions;
         this.columnFamilies = columnFamilies;
         enginePath = completePath;
+        replayWitness = new RocksDbReplayWitness(dbOptions);
 
         try
         {
+            replayWitness.BeginOpen(completePath);
             db = RocksDb.Open(dbOptions, completePath, columnFamilies);
         }
-        catch (Exception ex) when (IsCorruption(ex))
+        catch (Exception ex)
         {
+            replayWitness.Dispose();
+
+            if (!IsCorruption(ex))
+                throw;
+
             // The open found damage the engine's own checks catch — a block checksum that does not
             // match, an SST shorter than the MANIFEST recorded, a closed write-ahead log that is
             // missing or short. Nothing here may be repaired in place: the node refuses to start on
@@ -565,6 +607,7 @@ public class RocksDbWAL : IWAL, IDisposable
         catch
         {
             db.Dispose();
+            replayWitness.Dispose();
             throw;
         }
 
@@ -576,6 +619,7 @@ public class RocksDbWAL : IWAL, IDisposable
         {
             openedSyncLedger.Dispose();
             db.Dispose();
+            replayWitness.Dispose();
             throw;
         }
 
@@ -584,9 +628,9 @@ public class RocksDbWAL : IWAL, IDisposable
 
         try
         {
-            // What the engine replayed from its files, read before any write of this open: the sync
-            // ledger is compared with exactly this.
-            long replayed = (long)db.GetLatestSequenceNumber();
+            // How far the engine replayed an unbroken log, read before any write of this open: the
+            // sync ledger is compared with exactly this.
+            long replayed = replayWitness.ReplayedThrough((long)db.GetLatestSequenceNumber());
 
             string? currentVersion = firstTime ? null : GetMetaData("version");
 
@@ -614,6 +658,7 @@ public class RocksDbWAL : IWAL, IDisposable
             hardStateLedger.Dispose();
             syncLedger.Dispose();
             db.Dispose();
+            replayWitness.Dispose();
             throw;
         }
 
@@ -628,6 +673,30 @@ public class RocksDbWAL : IWAL, IDisposable
         KommanderMetrics.RegisterWalEngine(this);
     }
 
+    /// <summary>
+    /// Decides, before the engine opens, if this open may use the reuse of log files and the recovery
+    /// mode that comes with it (see <see cref="RocksDbWalTuning.RecycledLogFiles"/>). That mode opens
+    /// over damage in place of a failed open, so it is safe only when a sync ledger can report the
+    /// damage. A directory that has logs but no readable ledger opens in the strict mode once. That
+    /// open replays the logs into table files and creates the ledger, so the next open can reuse logs.
+    ///
+    /// <para><b>Two cases stay open, and both need an operator who changes the ledger file.</b> A ledger
+    /// copied from another engine passes this check, because the identity that would refuse it is inside
+    /// the engine. A deleted ledger selects the strict mode, but that mode reads damage in a log that the
+    /// reuse wrote as the end of the log, so it opens too. In both cases the open resets or creates the
+    /// ledger with a log line, and damage in the live log is not reported.</para>
+    /// </summary>
+    private bool CanReuseLogFiles(string directory, RocksDbWalTuning tuning)
+    {
+        if (tuning.RecycledLogFiles == 0 || !syncWrites)
+            return false;
+
+        if (!Directory.Exists(directory) || !Directory.EnumerateFiles(directory, "*.log").Any() || RocksDbSyncLedger.HasRecord(directory))
+            return true;
+
+        logger.LogInfoRocksDbWalLogReuseDeferred(directory);
+        return false;
+    }
 
     // ── Engine recovery after a latched storage error ────────────────────────────────────────────
     //
@@ -996,6 +1065,7 @@ public class RocksDbWAL : IWAL, IDisposable
 
         try
         {
+            replayWitness.BeginOpen(enginePath);
             db = RocksDb.Open(dbOptions, enginePath, columnFamilies);
             metadataColumnFamily = db.GetColumnFamily("metadata");
             engineClosed = false;
@@ -1194,10 +1264,11 @@ public class RocksDbWAL : IWAL, IDisposable
 
     /// <summary>
     /// Binds the sync ledger to the engine at open. A ledger that belongs to this engine and attests no
-    /// more than the engine replayed is adopted; one ahead of the replay is the lost-synced-writes
+    /// more than the engine replayed unbroken is adopted; one ahead of that is the lost-synced-writes
     /// verdict (<see cref="RecordLostSyncedWritesVerdict"/>) and is reset to the engine afterwards;
     /// one from another engine is reset; a missing one is created. <paramref name="replayed"/> is the
-    /// engine's sequence before any write of this open.
+    /// sequence through which the engine replayed an unbroken log
+    /// (<see cref="RocksDbReplayWitness.ReplayedThrough"/>), before any write of this open.
     /// </summary>
     private void BindSyncLedger(RocksDbSyncLedger.ReadStatus status, in RocksDbSyncLedger.Record record, long replayed, bool directoryErased)
     {
@@ -1218,6 +1289,7 @@ public class RocksDbWAL : IWAL, IDisposable
                 string detail = directoryErased
                     ? "; the format version and the engine identity written at the first open are gone as well"
                     : engineIdentity is null ? "; the engine identity this ledger was created for is gone as well" : "";
+                detail += replayWitness.DescribeHole();
 
                 RecordLostSyncedWritesVerdict(record.Sequence, replayed, detail);
 
@@ -1263,8 +1335,8 @@ public class RocksDbWAL : IWAL, IDisposable
         long verdict = Math.Max(lostSyncedWritesVerdict, 0) + 1;
         string reason =
             $"the write-ahead log lost synced writes: the sync ledger '{syncLedger.FilePath}' attests sequence {attested} as durable, " +
-            $"but the engine replayed only through sequence {replayed} ({attested - replayed} synced operations are missing{detail}). " +
-            "A log file was truncated or lost after its fsync, and the rows, watermarks, terms and votes it carried are gone with it";
+            $"but the engine replayed an unbroken log only through sequence {replayed} ({attested - replayed} synced operations are missing or follow a gap{detail}). " +
+            "A log file was truncated, damaged or lost after its fsync, and the rows, watermarks, terms and votes it carried are gone with it";
 
         if (!SetMetaData(LostSyncedWritesKey, $"{verdict}\n{reason}"))
             throw new RaftException($"RocksDB WAL at '{enginePath}' could not record its lost-synced-writes verdict; the open is refused.");
@@ -1322,14 +1394,14 @@ public class RocksDbWAL : IWAL, IDisposable
     private void VerifySyncLedgerAfterReopen()
     {
         long attested = syncLedger.AttestedSequence;
-        long replayed = (long)db.GetLatestSequenceNumber();
+        long replayed = replayWitness.ReplayedThrough((long)db.GetLatestSequenceNumber());
 
         if (attested <= replayed)
             return;
 
         LatchCorruption(new RaftException(
             $"the write-ahead log lost synced writes while the process ran: the sync ledger '{syncLedger.FilePath}' attests sequence {attested} " +
-            $"as durable, but the engine reopened after a storage failure replayed only through sequence {replayed}. " +
+            $"as durable, but the engine reopened after a storage failure replayed an unbroken log only through sequence {replayed}{replayWitness.DescribeHole()}. " +
             "This node must not vote or lead from this directory: move it aside and let the node rebuild from its peers."));
     }
 
@@ -5799,6 +5871,7 @@ public class RocksDbWAL : IWAL, IDisposable
             engineGuard.ExitWriteLock();
         }
 
+        replayWitness.Dispose();
         hardStateLedger.Dispose();
         syncLedger.Dispose();
         writeGuard.Dispose();

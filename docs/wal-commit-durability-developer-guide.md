@@ -461,12 +461,47 @@ RocksDB verifies a checksum on each block it reads and each log record it replay
 last option, a missing or short **closed** log fails the open. RocksDB does not track the live log. The
 sync ledger covers it.
 
-- `TolerateCorruptedTailRecords` tolerates only a **truncated** tail, which is the residue of a torn
-  write. A checksum mismatch anywhere in the file, the last record included, fails the open. RocksDB's own
-  default is `kPointInTimeRecovery`.
+- The recovery mode sets the effect of a damaged record in a log. It depends on the reuse of log files
+  (next section). With the reuse on, which is the default, the mode is `PointInTime`: the replay stops at
+  the first record that it cannot read, and the engine opens. The sync ledger then reports the loss.
+- With the reuse off, the mode is `TolerateCorruptedTailRecords`. It tolerates only a **truncated** tail,
+  which is the residue of a torn write. A checksum mismatch anywhere in the file, the last record
+  included, fails the open.
 - An iterator that reaches a damaged block does not throw. It becomes invalid and has the `Corruption`
   status. A scan that tests only `Valid()` would read a damaged SST as an empty log. All scans in
   `RocksDbWAL` end through `IteratorEnded`, which rethrows the error.
+
+### Reuse of log files
+
+An append to a new file makes the file longer, so each `fdatasync` also commits file system metadata.
+`RocksDbWalTuning.RecycledLogFiles` (default 4) is the number of obsolete `.log` files that the engine
+keeps and writes over again. An append inside an old file changes no metadata. On one NVMe drive with
+ext4, plain RocksDB needed 0.46 ms for a synced append of 5,400 bytes with the reuse, and 1.2 to 1.4 ms
+without it. The gain depends on the file system: on APFS it is about 6 %.
+
+- The reuse starts when the engine releases its first log, after about three memtables of rows. Files
+  from an earlier process life are not reused.
+- The files stay in the engine directory. A log is about as large as one shard memtable, so 4 files hold
+  about 256 MB at the default sizes. The gauge `raft.wal.alive_log_bytes` includes them.
+- A reused file has old records after its last new one. Each record carries the number of its log, so the
+  replay stops at the first old record. This is not damage, and the node restarts `Healthy`.
+- The strict recovery mode cannot tell old records from damage, and RocksDB turns the reuse off under it.
+  This is why the reuse changes the recovery mode.
+
+The change of mode has one visible effect. A damaged synced record in the **live** log no longer prevents
+the start of the node. The node starts, keeps the rows before the damage, and quarantines every partition
+on the engine until a leader repairs them. A missing or short closed log fails the open as before. If a
+table file already holds rows from after the damage, RocksDB refuses the open in both modes.
+
+The sync ledger makes this mode safe, so do not delete or copy the ledger file. The reuse applies only
+where the ledger can report a loss:
+
+- With `syncWrites` off, the reuse does not apply.
+- An open that finds logs but no readable ledger uses the strict mode and logs one `Information` line. The
+  reuse starts at the next open.
+
+You can turn the reuse off at any restart: set `RecycledLogFiles` to 0. An engine without the reuse, or an
+older version of the library, opens a directory that has reused files.
 
 ### The acknowledged-presence watermark
 
@@ -507,12 +542,18 @@ since a concurrent unsynced write may raise the engine's latest sequence past wh
 The sequence is written to the other slot and synced before the write is reported successful. Concurrent
 writers group-commit the ledger.
 
-The ledger is written after the engine's `fsync`. At open, a ledger ahead of the replayed sequence proves
-that synced writes are gone. The engine then records a verdict (metadata key `raft_lost_synced_writes`, a
-monotonic id plus a reason with both sequences), resets the ledger and continues to run. Its files are
-consistent but stale, and replication from a leader repairs them. All partitions on the engine are
-suspect. `IWAL.GetLostSyncedWritesReason(partition)` returns the reason for each one until that partition
-records its reconciliation (`MarkLostSyncedWritesReconciled`, metadata key
+The ledger is written after the engine's `fsync`. At open, a ledger ahead of the sequence through which
+the engine replayed an **unbroken** log proves that synced writes are gone. The engine's own latest
+sequence is not sufficient for this. The RocksDB reader skips a blank region (zeros, from a write that the
+device lost) with no report, and it continues at the next 32 KB block. The newest rows are then present
+and rows in the middle are gone. `RocksDbReplayWitness` sees each record of the replay through a RocksDB
+WAL filter, and it finds the gap in the sequence numbers. It also finds a log that starts blank.
+
+On such a loss, the engine records a verdict (metadata key `raft_lost_synced_writes`, a monotonic id plus
+a reason with both sequences), resets the ledger and continues to run. Its files are consistent but stale,
+and replication from a leader repairs them. All partitions on the engine are suspect.
+`IWAL.GetLostSyncedWritesReason(partition)` returns the reason for each one until that partition records
+its reconciliation (`MarkLostSyncedWritesReconciled`, metadata key
 `raft_reconciled_lost_synced_writes_p{partition}`). A crash before the reconciliation quarantines again. A
 later event has a higher id and quarantines partitions that reconciled the earlier one.
 
@@ -591,7 +632,7 @@ polls it on its tick and moves the partition to `EngineFailed`.
 
 ### Operator signals
 
-- `Critical` — `RocksDB WAL at '…' lost synced writes: the sync ledger '…' attests sequence A as durable, but the engine replayed only through sequence R …` (the engine, once per event)
+- `Critical` — `RocksDB WAL at '…' lost synced writes: the sync ledger '…' attests sequence A as durable, but the engine replayed an unbroken log only through sequence R …` (the engine, once per event). The `LOG` file in the engine directory names the damaged log and the bytes that the replay dropped.
 - `Critical` — `Restore found the storage engine lost synced writes: the surviving log is contiguous through P at term T …` (each partition)
 - `Warning` — `… restored the hard state of partition N from the hard-state ledger (term T, vote V) …`
 - `Critical` — `Restore found acknowledged entries missing: … acknowledged ids through A … contiguous only through P …`
@@ -668,6 +709,8 @@ Kommander.Tests/
 │                                              in-process, a cluster elects again after space returns
 ├─ WAL/TestRocksDbSyncLedger.cs               real file damage against the ledgers: truncated, cut, flushed,
 │                                              deleted live logs; the forgotten vote; the counterweights
+├─ WAL/TestRocksDbLogReuse.cs                 a reused log after a crash, and damage in it: every synced row
+│                                              is replayed, or the loss is reported
 ├─ WAL/TestStorageVerdictRestore.cs           a single voter on a truncated live log: quarantined across
 │                                              restarts, accepted by policy, healthy after
 ├─ WAL/TestLostAcknowledgedEntriesCluster.cs  a follower's live log cut on disk, repaired by the leader
